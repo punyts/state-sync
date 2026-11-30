@@ -151,6 +151,27 @@ export type AppliedHandler = (change: RevisedChange, clientId: string) => void;
 /** Server logic for a client's emit */
 export type EmitHandler = (name: string, value: JsonValue | undefined, clientId: string) => void;
 
+/**
+ * A device holds the write token for the namespace, or part of it (docs/design/statenet-write-token.md): it orders every
+ * change of what it holds, so the authority orders none of them. A client change there that passes access goes to the
+ * device, and is answered once the device ordered it, or the node did after the token ended
+ */
+export interface AuthorityHold {
+    /**
+     * What the device holds: the paths at or below these patterns' matches. Without them it holds the whole namespace;
+     * with them the authority orders the rest, and folds in what the device ordered (`fold`)
+     */
+    readonly patterns?: readonly PathPattern[];
+    divert: (change: Change, from: { clientId: string; access?: Access }) => Promise<Omit<AckMessage, "type">>;
+}
+
+/** A save of a held namespace that its holder's node makes itself (one aggregate batch over several namespaces) */
+export interface HeldSave {
+    readonly stored: StoredNamespace;
+    /** The save landed: the namespace is durable up to its revision */
+    readonly landed: () => void;
+}
+
 /** A write made by server logic */
 export type ServerWrite = Pick<Change, "path" | "op" | "value">;
 
@@ -163,6 +184,52 @@ export interface Authority {
      * once
      */
     submit: (change: Change, from: { clientId: string; access?: Access }) => Omit<AckMessage, "type">;
+    /**
+     * A change as a session's would be handled, answered when it is: at once, or, while a device holds the namespace,
+     * once the device ordered it. `asRequest` keeps it as a request whatever the writer's right (a device's change
+     * after its token was fenced), which needs write or request
+     */
+    order: (change: Change, from: { clientId: string; access?: Access }, options?: { asRequest?: boolean }) => Promise<Omit<AckMessage, "type">>;
+    /**
+     * A device takes the write token for the namespace, or part of it (`hold.patterns`). Held whole: from now on client
+     * changes go to `hold.divert`, server writes, undo, redo and approving a request are refused, and nothing is saved
+     * but through `heldSave`. Held in part: the same for a change that touches the part (in it, or replacing or removing
+     * an ancestor of it), and the authority orders and saves the rest. Throws when a device holds the namespace whole, or
+     * a hold of it whole meets one of a part
+     */
+    hold: (hold: AuthorityHold) => void;
+    /** The token ended: the authority orders again what the hold held, from the last change the device sent */
+    release: (hold: AuthorityHold) => void;
+    /** Whether a device holds the whole namespace */
+    held: () => boolean;
+    /**
+     * Why changes the device holding a part ordered cannot be folded in, or undefined when they can: tried in order on a
+     * copy of the state, each must be in the part (or, one in `gated`, touch it), at a sync path that is not server-only or secret, have its parent,
+     * and pass the change handlers unchanged (but those in `gated`). Changes already applied are skipped
+     */
+    checkFold: (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>) => string | undefined;
+    /**
+     * Changes the device holding a part ordered, folded into the namespace's history under its next revisions: applied,
+     * logged, saved and pushed to every client. Checked whole first (`checkFold`, which throws), and put back whole when
+     * applying fails. Returns the revision of each; a change applied already keeps its revision
+     */
+    fold: (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>) => number[];
+    /**
+     * Why changes the device holding the namespace ordered cannot be accepted, or undefined when they can: tried in
+     * order on a copy of the state, each must follow the revision before it, be at a sync path that is not
+     * server-only or secret, have its parent, and pass the change handlers unchanged (but those in `gated`: other
+     * writers' changes the handlers passed before they went to the device). Changes at or below the current revision
+     * are ones sent again and are skipped
+     */
+    check: (changes: readonly RevisedChange[], gated?: ReadonlySet<string>) => string | undefined;
+    /**
+     * Changes the device holding the namespace ordered, at its revisions: each applied, logged and pushed to every
+     * client as the authority's own. They are checked whole first (`check`), which throws before anything is applied,
+     * and a failure while applying puts everything back, so a batch lands whole or not at all. Returns the revision
+     */
+    accept: (changes: readonly RevisedChange[], gated?: ReadonlySet<string>) => number;
+    /** The namespace as it is saved, for the holder's node to save it with others in one batch */
+    heldSave: () => HeldSave;
     /** Decides a request as `access` (the owner, someone who may read and write its path, or its requester) */
     decide: (decision: RequestDecision, access?: Access) => DecisionOutcome;
     /** Copies of the requests: pending, and decided ones still kept */
@@ -237,8 +304,12 @@ interface Session {
     requestsOnly?: boolean;
     /** Who the connection is and the grant it presents, for `AuthorityOptions.access` */
     access?: Access;
-    /** Takes the session's acks in place of its connection (`submit`) */
+    /** Takes the session's acks in place of its connection (`submit`, `order`) */
     answer?: (ack: Omit<AckMessage, "type">) => void;
+    /** Its answer may come later (`order`): a change of a held namespace goes to the device */
+    waits?: boolean;
+    /** Every change is kept as a request (`order` with `asRequest`) */
+    asRequest?: boolean;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -345,6 +416,15 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     /** The changes to be saved that no landed save holds yet, and whether writes are refused for them */
     let unsaved = 0;
     let refusing = false;
+    /** The device that holds the namespace's write token whole, when one does */
+    let holding: AuthorityHold | undefined;
+    /** The devices that hold parts of the namespace */
+    const parts = new Set<AuthorityHold>();
+    /** The hold a change at a path goes to: the whole one, or the part it touches */
+    const holderOf = (path: string): AuthorityHold | undefined =>
+        holding ?? [...parts].find((part) => part.patterns?.some((pattern) => mayTouch(pattern, pathSteps(path))) === true);
+    /** Client changes sent to the device that holds the namespace and not answered yet: held like unsaved changes */
+    let diverted = 0;
     const ephemeral = (options.ephemeral ?? []).map(patternOf);
     const isEphemeral = (path: string) => ephemeral.some((pattern) => patternCovers(pattern, path));
     const secret = (options.secret ?? []).map(patternOf);
@@ -418,7 +498,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     const save = async () => {
-        if (!dirty) {
+        //a held namespace is saved by its holder's node, in one batch with the others the token covers (heldSave)
+        if (!dirty || holding !== undefined) {
             return;
         }
         dirty = false;
@@ -460,12 +541,12 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
      * save, so a refusal tries a failed save again, unless one is running (a save held until the link is back)
      */
     const holdsTooMany = (): boolean => {
-        if (unsaved < maxUnsaved) {
+        if (unsaved + diverted < maxUnsaved) {
             return false;
         }
         if (!refusing) {
             refusing = true;
-            report(CATEGORY, "Refusing writes to %s: %s changes are not saved yet", [namespace, unsaved]);
+            report(CATEGORY, "Refusing writes to %s: %s changes are not saved yet, %s wait for the device that holds it", [namespace, unsaved, diverted]);
         }
         if (dirty && !saveRunning) {
             queueSave();
@@ -612,8 +693,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Keeps a change from someone who may only request it as a pending request, and tells who sees it */
-    const makeRequest = (session: Session, received: Change, allowed: AccessAllowed) => {
-        const by = (session.access as Access).subject;
+    const makeRequest = (session: Session, received: Change, allowed: Pick<AccessAllowed, "chain" | "lasts" | "requestMs">) => {
+        const by = session.access?.subject ?? session.clientId;
         const pending = [...requests.values()].filter((request) => request.status === "pending");
         if (pending.length >= maxRequests || pending.filter((request) => request.by === by).length >= perRequester) {
             rejected(session, received, "too many requests");
@@ -654,6 +735,9 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
         if (decision.action === "reject") {
             return endRequest(request, "rejected", { decidedBy: access.subject, ...(decision.note === undefined ? {} : { note: decision.note }) });
+        }
+        if (holderOf(request.change.path) !== undefined) {
+            return { ok: false, code: "held", reason: `${request.change.path} of ${namespace} is held by a device: approve the request once its token ends` };
         }
         if (!isEphemeral(request.change.path) && holdsTooMany()) {
             return { ok: false, code: "unsaved", reason: `${namespace} holds ${unsaved} changes that are not saved yet` };
@@ -738,6 +822,9 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
 
     /** Checks a server write before anything is written; throws with the reason */
     const checkWrite = (write: ServerWrite) => {
+        if (holderOf(write.path) !== undefined) {
+            throw new Error(`${write.path} of ${namespace} is held by a device: it orders every change there until its token ends`);
+        }
         if (!isSyncPath(write.path)) {
             throw new Error(`${write.path} is not a sync path`);
         }
@@ -781,7 +868,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Runs the handlers that touch the change in registration order: the change as adjusted, or the first rejection */
-    const runHandlers = (clientId: string, received: Change, request?: ChangeContext["request"]): { change: Change; adjusted: boolean } | { reason: string } => {
+    const runHandlers = (clientId: string, received: Change, request?: ChangeContext["request"], read: Store<any> = store): { change: Change; adjusted: boolean } | { reason: string } => {
         let change = received;
         let adjusted = false;
         const since = log.filter((logged) => logged.revision > received.base);
@@ -796,7 +883,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 verdict = handler({
                     change: copyJson<Change>(change),
                     clientId,
-                    get: (path) => copyJson(store.get(path)),
+                    get: (path) => copyJson(read.get(path)),
                     stale,
                     since: copyJson<RevisedChange[]>(since),
                     ...(request === undefined ? {} : { request: { ...request } })
@@ -857,6 +944,25 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             ack(session, { id: received.id, result: "rejected", reason: `${namespace} holds ${unsaved} changes that are not saved yet`, code: "unsaved" });
             return;
         }
+        if (session.asRequest === true) {
+            //a change a device applied after its token was fenced: a request, never a write
+            const context = options.access?.context();
+            const need = { address: options.access?.address ?? "", path: received.path };
+            const writes = options.access === undefined || context === undefined ? undefined : checkAccess(session.access, { ...need, right: "write" }, context);
+            const asks = writes === undefined || writes.ok ? writes : checkAccess(session.access, { ...need, right: "request" }, context as GrantContext);
+            if (asks !== undefined && !asks.ok) {
+                rejected(session, received, "no write or request access");
+                ack(session, { id: received.id, result: "rejected", reason: asks.reason, code: "access" });
+                return;
+            }
+            if (isSecret(received.path)) {
+                rejected(session, received, "secret");
+                ack(session, { id: received.id, result: "rejected", reason: `${received.path} is secret: it is never kept as a request`, code: "invalid" });
+                return;
+            }
+            makeRequest(session, received, asks ?? { chain: [], lasts: Number.POSITIVE_INFINITY });
+            return;
+        }
         if (options.access !== undefined) {
             const context = options.access.context();
             const allowed = checkAccess(session.access, { address: options.access.address, path: received.path, right: "write" }, context);
@@ -873,6 +979,34 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 ack(session, { id: received.id, result: "rejected", reason: allowed.reason, code: "access" });
                 return;
             }
+        }
+        const holder = isSecret(received.path) ? undefined : holderOf(received.path);
+        if (holder !== undefined) {
+            //the device that holds the token orders it; the answer comes when it did
+            if (session.waits !== true && session.answer !== undefined) {
+                ack(session, { id: received.id, result: "rejected", reason: `${namespace} is held by a device`, code: "unavailable" });
+                return;
+            }
+            //the server logic's gates run here, on the node, before the device orders the change
+            const gated = runHandlers(session.clientId, received);
+            if ("reason" in gated) {
+                rejected(session, received, "server logic");
+                ack(session, { id: received.id, result: "rejected", reason: gated.reason, code: "logic" });
+                return;
+            }
+            const from = { clientId: session.clientId, ...(session.access === undefined ? {} : { access: session.access }) };
+            const settle = (answer: Omit<AckMessage, "type">) => {
+                diverted--;
+                if (refusing && unsaved + diverted < maxUnsaved) {
+                    refusing = false;
+                }
+                ack(session, gated.adjusted && answer.result === "applied" ? { ...answer, result: "adjusted", value: copyJson(gated.change.value) } : answer);
+            };
+            diverted++;
+            holder.divert(copyJson<Change>(gated.change), from).then(settle, (error: unknown) =>
+                settle({ id: received.id, result: "rejected", reason: `the device did not order it: ${errorName(error)}`, code: "unavailable" })
+            );
+            return;
         }
         const outcome = runHandlers(session.clientId, received);
         if ("reason" in outcome) {
@@ -934,6 +1068,10 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
 
     /** Moves the newest entry of one stack to the other, writing what its path held before; the revision written */
     const travel = (from: HistoryEntry[], to: HistoryEntry[], verb: string): number | undefined => {
+        const newest = from[from.length - 1];
+        if (newest !== undefined && holderOf(newest.change.path) !== undefined) {
+            return undefined;
+        }
         const entry = from.pop();
         if (entry === undefined) {
             return undefined;
@@ -1034,6 +1172,132 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     const sweeping = options.access === undefined ? undefined : setInterval(sweep, Math.max(10, requestOptions.sweepMs ?? 60_000));
     (sweeping as { unref?: () => void } | undefined)?.unref?.();
 
+    /** Why changes a device ordered cannot be accepted, tried in order on a copy of the state; undefined when they can */
+    const checkAccepted = (changes: readonly RevisedChange[], gated?: ReadonlySet<string>): string | undefined => {
+        const trial: Store<any> = createStore(copyJson(store.get("$")));
+        let expect = revision;
+        for (const change of changes) {
+            if (typeof change?.revision !== "number" || change.revision <= revision) {
+                continue;
+            }
+            if (change.revision !== expect + 1) {
+                return `a change at revision ${change.revision} of ${namespace} does not follow revision ${expect}`;
+            }
+            expect = change.revision;
+            const { revision: _revision, ephemeral: _ephemeral, ...plain } = change;
+            const parsed = parseMessage({ type: "change", change: plain }, limits);
+            if (!parsed.ok) {
+                return `a change at revision ${change.revision} of ${namespace} is not valid: ${parsed.error.message}`;
+            }
+            if (!isSyncPath(change.path) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path)) {
+                return `a device may not write ${change.path} of ${namespace}`;
+            }
+            const parent = parentOf(change.path);
+            if (change.op !== "delete" && !createParents && parent !== "$" && !isComposite(trial.get(parent))) {
+                return `${parent} of ${namespace} does not exist`;
+            }
+            if (gated?.has(change.id) !== true) {
+                const gate = runHandlers(`token`, plain as Change, undefined, trial);
+                if ("reason" in gate) {
+                    return `server logic refused the change of ${change.path} of ${namespace}`;
+                }
+                if (gate.adjusted) {
+                    return `server logic would change the value at ${change.path} of ${namespace}`;
+                }
+            }
+            try {
+                applyChange(trial, change);
+            }
+            catch (error) {
+                return `the change of ${change.path} of ${namespace} cannot be applied: ${errorName(error)}`;
+            }
+        }
+        return undefined;
+    };
+
+    /** Why changes a device holding a part ordered cannot be folded in, tried in order on a copy of the state */
+    const checkFolded = (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>): string | undefined => {
+        const trial: Store<any> = createStore(copyJson(store.get("$")));
+        for (const change of changes) {
+            if (typeof change?.id === "string" && applied.has(change.id)) {
+                continue;
+            }
+            const parsed = parseMessage({ type: "change", change }, limits);
+            if (!parsed.ok) {
+                return `a change of ${namespace} is not valid: ${parsed.error.message}`;
+            }
+            //the device writes in its part; another writer's change it was sent may replace an ancestor of it too
+            const within = gated?.has(change.id) === true
+                ? hold.patterns?.some((pattern) => mayTouch(pattern, pathSteps(change.path)))
+                : hold.patterns?.some((pattern) => patternCovers(pattern, change.path));
+            if (!isSyncPath(change.path) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path) || within !== true) {
+                return `a device may not write ${change.path} of ${namespace}`;
+            }
+            const parent = parentOf(change.path);
+            if (change.op !== "delete" && !createParents && parent !== "$" && !isComposite(trial.get(parent))) {
+                return `${parent} of ${namespace} does not exist`;
+            }
+            if (gated?.has(change.id) !== true) {
+                const gate = runHandlers("token", { ...change, base: revision }, undefined, trial);
+                if ("reason" in gate) {
+                    return `server logic refused the change of ${change.path} of ${namespace}`;
+                }
+                if (gate.adjusted) {
+                    return `server logic would change the value at ${change.path} of ${namespace}`;
+                }
+            }
+            try {
+                applyChange(trial, change);
+            }
+            catch (error) {
+                return `the change of ${change.path} of ${namespace} cannot be applied: ${errorName(error)}`;
+            }
+        }
+        return undefined;
+    };
+
+    /**
+     * Runs a device's changes in: when anything fails while applying them, everything is put back, so nothing of them is
+     * applied, logged or pushed, and the failure is thrown
+     */
+    const atomically = <T>(batch: RevisedChange[], apply: () => T): T => {
+        const before = { state: copyJson<{ [key: string]: JsonValue }>(store.get("$")), revision, log: [...log], applied: new Map(applied), unsaved, serial, dirty };
+        try {
+            return apply();
+        }
+        catch (error) {
+            const now = store.get("$") as { [key: string]: JsonValue };
+            for (const key of Object.keys(now)) {
+                if (!(key in before.state)) {
+                    store.delete(`$.${key}`);
+                }
+            }
+            for (const [key, value] of Object.entries(before.state)) {
+                applyChange(store, { path: `$.${key}`, op: "set", value });
+            }
+            revision = before.revision;
+            log.splice(0, log.length, ...before.log);
+            applied.clear();
+            for (const [id, at] of before.applied) {
+                applied.set(id, at);
+            }
+            ({ unsaved, serial, dirty } = before);
+            report(CATEGORY, "Running %s changes of a device into %s failed, and nothing of them was kept: %s", [batch.length, namespace, errorName(error)]);
+            throw error;
+        }
+    };
+
+    /** A session for one change a caller hands over itself, whose ack goes to `answer` */
+    const callerSession = (from: { clientId: string; access?: Access }, answer: (ack: Omit<AckMessage, "type">) => void, extra: Pick<Session, "waits" | "asRequest"> = {}): Session => ({
+        connection: { send: () => undefined, close: () => undefined },
+        welcomed: true,
+        clientId: from.clientId,
+        wire: createSyncWire(limits),
+        ...(from.access === undefined ? {} : { access: from.access }),
+        answer,
+        ...extra
+    });
+
     return {
         namespace,
         submit: (change, from) => {
@@ -1042,18 +1306,116 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 return { id: change.id, result: "rejected", reason: parsed.error.message, code: "invalid" };
             }
             let answer: Omit<AckMessage, "type"> | undefined;
-            const session: Session = {
-                connection: { send: () => undefined, close: () => undefined },
-                welcomed: true,
-                clientId: from.clientId,
-                wire: createSyncWire(limits),
-                ...(from.access === undefined ? {} : { access: from.access }),
-                answer: (given) => {
-                    answer = given;
+            onChange(callerSession(from, (given) => {
+                answer = given;
+            }), copyJson<Change>(change));
+            return answer ?? { id: change.id, result: "rejected", reason: "the change was not answered", code: "invalid" };
+        },
+        order: (change, from, orderOptions = {}) => {
+            const parsed = parseMessage({ type: "change", change }, limits);
+            if (!parsed.ok) {
+                return Promise.resolve({ id: change.id, result: "rejected", reason: parsed.error.message, code: "invalid" });
+            }
+            return new Promise((resolve) => onChange(callerSession(from, resolve, { waits: true, ...(orderOptions.asRequest === true ? { asRequest: true } : {}) }), copyJson<Change>(change)));
+        },
+        hold: (hold) => {
+            if (holding !== undefined || (hold.patterns === undefined && parts.size > 0)) {
+                throw new Error(`${namespace} is held by a device already`);
+            }
+            if (hold.patterns === undefined) {
+                holding = hold;
+                report(CATEGORY, "A device holds %s from revision %s", [namespace, revision]);
+                return;
+            }
+            parts.add(hold);
+            report(CATEGORY, "A device holds %s patterns of %s from revision %s", [hold.patterns.length, namespace, revision]);
+        },
+        release: (hold) => {
+            if (parts.delete(hold)) {
+                report(CATEGORY, "A device's hold of part of %s ended at revision %s", [namespace, revision]);
+                return;
+            }
+            if (holding !== hold) {
+                return;
+            }
+            holding = undefined;
+            report(CATEGORY, "The device's hold of %s ended at revision %s", [namespace, revision]);
+            if (dirty) {
+                queueSave();
+            }
+        },
+        held: () => holding !== undefined,
+        check: (changes, gated) => checkAccepted(changes, gated),
+        checkFold: (hold, changes, gated) => checkFolded(hold, changes, gated),
+        fold: (hold, changes, gated) => {
+            if (!parts.has(hold)) {
+                throw new Error(`${namespace} has no such part held by a device`);
+            }
+            const refused = checkFolded(hold, changes, gated);
+            if (refused !== undefined) {
+                throw new Error(refused);
+            }
+            const batch: RevisedChange[] = [];
+            const revisions = atomically(batch, () =>
+                changes.map((change) => {
+                    const known = applied.get(change.id);
+                    if (known !== undefined) {
+                        return known;
+                    }
+                    const { id, path, op } = change;
+                    const at = commit(change.value === undefined ? { id, path, op, base: revision } : { id, path, op, value: change.value, base: revision }, undefined, batch).revision;
+                    rememberApplied(id, at);
+                    return at;
+                })
+            );
+            push(batch);
+            if (batch.length > 0) {
+                report(CATEGORY, "Folded %s changes of a device that holds part of %s in, to revision %s", [batch.length, namespace, revision]);
+            }
+            return revisions;
+        },
+        accept: (changes, gated) => {
+            if (holding === undefined) {
+                throw new Error(`${namespace} is not held by a device`);
+            }
+            const refused = checkAccepted(changes, gated);
+            if (refused !== undefined) {
+                throw new Error(refused);
+            }
+            const batch: RevisedChange[] = [];
+            atomically(batch, () => {
+                for (const change of changes) {
+                    if (change.revision <= revision) {
+                        continue;
+                    }
+                    const { id, path, op, base } = change;
+                    commit(change.value === undefined ? { id, path, op, base } : { id, path, op, value: change.value, base }, undefined, batch);
+                    rememberApplied(id, revision);
+                }
+            });
+            push(batch);
+            if (batch.length > 0) {
+                report(CATEGORY, "Accepted %s changes of %s from the device that holds it, to revision %s", [batch.length, namespace, revision]);
+            }
+            return revision;
+        },
+        heldSave: () => {
+            const taking = unsaved;
+            const at = serial;
+            const stored = storedNamespace();
+            return {
+                stored,
+                landed: () => {
+                    unsaved = Math.max(0, unsaved - taking);
+                    if (serial === at) {
+                        dirty = false;
+                    }
+                    if (refusing && unsaved < maxUnsaved) {
+                        refusing = false;
+                    }
+                    markDurable(stored.revision);
                 }
             };
-            onChange(session, copyJson<Change>(change));
-            return answer ?? { id: change.id, result: "rejected", reason: "the change was not answered", code: "invalid" };
         },
         decide: (decision, access) => decide(decision, access),
         requests: () => copyJson<StoredRequest[]>([...requests.values()]),

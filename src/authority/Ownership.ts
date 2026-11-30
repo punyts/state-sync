@@ -41,6 +41,19 @@ export interface OwnershipStore {
 export interface EpochStorage {
     load(address: string): Promise<StoredNamespace | undefined>;
     save(address: string, stored: StoredNamespace, epoch: number): Promise<void>;
+    /**
+     * Saves several namespaces of one owner whole, in one transaction (docs/design/statenet-write-token.md, "Return"):
+     * each fenced by its own epoch, so one save from an older epoch throws `FencedError` and nothing is written; a save
+     * that landed already (`isResave`) writes nothing. A storage without it takes no batch of more than one namespace
+     */
+    saveBatch?(saves: readonly BatchSave[]): Promise<void>;
+}
+
+/** One namespace of a batch save, under the epoch its node holds it under */
+export interface BatchSave {
+    readonly address: string;
+    readonly stored: StoredNamespace;
+    readonly epoch: number;
 }
 
 /** Thrown by an `EpochStorage` for a save from an older epoch: the node lost ownership */
@@ -99,6 +112,19 @@ export const createMemoryEpochStorage = (): EpochStorage & { epochOf: (address: 
             }
             if (found !== undefined && epoch === current && isResave(stored, found.stored)) return;
             namespaces.set(address, { stored: structuredClone(stored), epoch });
+        },
+        saveBatch: async (saves) => {
+            for (const { address, epoch } of saves) {
+                const current = namespaces.get(address)?.epoch ?? 0;
+                if (epoch < current) {
+                    throw new FencedError(address, epoch, current);
+                }
+            }
+            for (const { address, stored, epoch } of saves) {
+                const found = namespaces.get(address);
+                if (found !== undefined && epoch === found.epoch && isResave(stored, found.stored)) continue;
+                namespaces.set(address, { stored: structuredClone(stored), epoch });
+            }
         },
         epochOf: (address) => namespaces.get(address)?.epoch ?? 0
     };
@@ -312,6 +338,8 @@ export class OwnerNode implements NodePeer {
     private readonly leaseMs: number;
     private stopped = false;
     private readonly now: () => number;
+    /** Namespaces a device holds the write token of: never handed off or moved until it ends */
+    private readonly pinned = new Set<string>();
 
     constructor(private readonly options: OwnerNodeOptions) {
         this.id = options.id;
@@ -331,6 +359,18 @@ export class OwnerNode implements NodePeer {
     /** Whether this node owns a namespace now */
     owns(address: string): boolean {
         return this.hosted.has(address);
+    }
+
+    /**
+     * Keeps a namespace here while a device holds its write token (docs/design/statenet-write-token.md): no claim takes
+     * it and the policy does not move it, until `unpin`
+     */
+    pin(address: string): void {
+        this.pinned.add(address);
+    }
+
+    unpin(address: string): void {
+        this.pinned.delete(address);
     }
 
     /** The authority of a namespace this node owns */
@@ -466,6 +506,10 @@ export class OwnerNode implements NodePeer {
         if (hosted === undefined) {
             return undefined;
         }
+        if (this.pinned.has(address)) {
+            report(CATEGORY, "Node %s keeps %s: a device holds its write token", [this.id, address]);
+            return undefined;
+        }
         hosted.ordering = false;
         const start = performance.now();
         const authority = await this.host.authority(address, hosted.epoch);
@@ -543,7 +587,7 @@ export class OwnerNode implements NodePeer {
     /** Orders one change at the namespace's authority as the writer's access, which applies a resent change once */
     private async order(address: string, hosted: Hosted, change: Change, access?: Access): Promise<WriteOutcome> {
         const authority = await this.host.authority(address, hosted.epoch);
-        const ack = authority.submit(change, { clientId: `node:${this.id}`, ...(access === undefined ? {} : { access }) });
+        const ack = await authority.order(change, { clientId: `node:${this.id}`, ...(access === undefined ? {} : { access }) });
         switch (ack.result) {
             case "rejected":
                 return { result: "rejected", reason: ack.reason ?? "rejected", ...(ack.code === undefined ? {} : { code: ack.code }) };
@@ -571,7 +615,7 @@ export class OwnerNode implements NodePeer {
     /** Moves ownership to the node that sends most of the writes, when the policy says it pays */
     private considerMove(address: string): void {
         const to = this.options.policy?.moveTo(address, this.id);
-        if (to === undefined) {
+        if (to === undefined || this.pinned.has(address)) {
             return;
         }
         const peer = this.options.link(to);

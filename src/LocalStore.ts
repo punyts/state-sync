@@ -6,11 +6,12 @@ import type { JsonValue } from "./Change.js";
  * - outbox: the changes waiting for the authority
  * - document: the app document, kept by the host
  * - local: the changes at paths that stay on the device (`SyncClientOptions.local`)
+ * - held: the write tokens a device holds, with what it ordered (`createTokenDevice`)
  */
-export type LocalPart = "confirmed" | "outbox" | "document" | "local";
+export type LocalPart = "confirmed" | "outbox" | "document" | "local" | "held";
 
 /** Every part a namespace is kept in */
-export const LOCAL_PARTS: readonly LocalPart[] = ["confirmed", "outbox", "document", "local"];
+export const LOCAL_PARTS: readonly LocalPart[] = ["confirmed", "outbox", "document", "local", "held"];
 
 /** The port the sync client keeps its state in across reloads */
 export interface LocalStore {

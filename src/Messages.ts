@@ -211,10 +211,145 @@ export const REVOKED_CODE = "revoked";
 
 /**
  * The error codes an authority answers a decision it does not make with: the request is not there or not pending
- * (no-request), the client may not make it (not-allowed), or the namespace holds too many unsaved changes (unsaved)
+ * (no-request), the client may not make it (not-allowed), the namespace holds too many unsaved changes (unsaved), or
+ * a device holds the namespace's write token, so nothing is approved until it ends (held)
  */
-export const REQUEST_ERROR_CODES = ["no-request", "not-allowed", "unsaved"] as const;
+export const REQUEST_ERROR_CODES = ["no-request", "not-allowed", "unsaved", "held"] as const;
 export type RequestErrorCode = (typeof REQUEST_ERROR_CODES)[number];
 
 /** The error codes parseMessage gives */
 export type SyncErrorCode = "invalid-json" | "too-large" | "invalid-message";
+
+/**
+ * One entry of a write token's scope (docs/design/statenet-write-token.md, "Scopes"): an address and a path pattern
+ * under its `$`, whose segments are keys, `*` (any one key) or `**` (any depth, itself included; last segment only),
+ * or an address prefix of one owner (`<owner>/component/`) with the namespaces under it that are taken, whose pattern is
+ * `$`. A token covers what its patterns match and everything under it. A pattern of `$` holds the whole namespace: the
+ * device orders all of it. Any other holds part of it: the node orders the rest
+ */
+export type TokenScopeEntry =
+    | { readonly address: string; readonly pattern: string }
+    | { readonly prefix: string; readonly pattern: string; readonly addresses: readonly string[] };
+
+/** What a write token covers: entries of one owner */
+export type TokenScope = readonly TokenScopeEntry[];
+
+/** What a write token says, signed by the node that issued it */
+export interface WriteTokenClaims {
+    /** The token's id */
+    readonly id: string;
+    /** The node that signed it and orders its namespaces when it ends */
+    readonly node: string;
+    /** The owner of every namespace it covers */
+    readonly owner: string;
+    /** What it covers: no other token may be taken over any of it */
+    readonly scope: TokenScope;
+    /** The device's public key (Ed25519, SPKI DER in base64url): every message about the token is signed with it */
+    readonly device: string;
+    /** Who took it */
+    readonly subject: string;
+    /** The permission entry it was granted from; none for the owner's own token. Revoking the entry recalls it */
+    readonly entry?: string;
+    /** The owner's token epoch at the node when it was taken */
+    readonly epoch: number;
+    /** When it was signed and when its lease ends, in milliseconds since the epoch */
+    readonly issued: number;
+    readonly until: number;
+    /** An offline lease (24 hours by default), not one renewed by heartbeat (5 minutes) */
+    readonly offline: boolean;
+}
+
+/**
+ * A namespace as a device takes it: a whole one with its state at a revision; a part one with neither, since the device
+ * reads it as any client does
+ */
+export interface HeldNamespace {
+    readonly address: string;
+    readonly revision?: number;
+    readonly state?: { [key: string]: JsonValue };
+}
+
+/**
+ * The changes a device ordered in one namespace, oldest first. In a namespace held whole each is at its revision of the
+ * namespace; in one held in part at the device's own sequence there (1, 2, …), and the node folds them into the
+ * namespace's history under its next revisions
+ */
+export interface TokenBatch {
+    readonly address: string;
+    readonly changes: readonly RevisedChange[];
+}
+
+/**
+ * How far each namespace of a token is durable, after the node saved what the device sent: a revision of a namespace held
+ * whole, the device's sequence in one held in part
+ */
+export interface TokenDurable {
+    readonly address: string;
+    readonly revision: number;
+}
+
+/**
+ * Why a node refused a token message: the person may not write the path (access), the owner's policy does not let a
+ * device take it (policy), another token covers part of it (held), the node does not order a namespace of it
+ * (elsewhere), the message is not valid or its changes do not follow (invalid), its proof does not check (proof),
+ * the node knows no such token (unknown), or the node could not save (failed; the device sends it again)
+ */
+export const TOKEN_REFUSAL_CODES = ["access", "policy", "held", "elsewhere", "invalid", "proof", "unknown", "failed"] as const;
+export type TokenRefusalCode = (typeof TOKEN_REFUSAL_CODES)[number];
+
+/**
+ * A device asks its node for the write token of a scope. `key` is the device's public key; `proof` signs
+ * `takeProofText(scope, at, { offline, grant, subject })` with it, so no part of the take can be changed, and a proof is
+ * taken once. `grant` is the token of the permission entry the person writes the scope by (none for the owner)
+ */
+export interface TokenTakeMessage {
+    type: "token-take";
+    rid: number;
+    scope: TokenScopeEntry[];
+    key: string;
+    at: number;
+    proof: string;
+    offline?: boolean;
+    grant?: string;
+}
+
+/**
+ * The messages a device sends about a token it holds, each with the token, a sequence number that only grows and a
+ * proof that signs `tokenProofText(type, id, seq, tokenBodyDigest({ batches, grant }))` with the device's key:
+ * - token-renew: the heartbeat, which renews the lease
+ * - token-stream: what the device ordered and has not sent, saved by the node as one aggregate batch
+ * - token-return: the rest, and the token back. It carries the grant the token was taken with, so a node that no longer
+ *   knows the token (it restarted, or answered a return that was lost) keeps the changes as requests by its holder
+ */
+export interface TokenHeldMessage {
+    type: "token-renew" | "token-stream" | "token-return";
+    rid: number;
+    token: string;
+    seq: number;
+    proof: string;
+    batches?: TokenBatch[];
+    grant?: string;
+}
+
+export type TokenDeviceMessage = TokenTakeMessage | TokenHeldMessage;
+
+/**
+ * What a node sends a device about its tokens:
+ * - token-granted: the token, and each namespace it holds (with its state when held whole)
+ * - token-renewed: the token with its lease renewed
+ * - token-accepted / token-returned: what the device sent is saved; the token is held still / back at the node
+ * - token-fenced: the token ended without being returned (its lease ran out, a recall found the device away, or the
+ *   node no longer knows it); the changes the device sent after the fence were kept as requests (`requested`, their ids)
+ * - token-refused: the message was refused, with a code of `TOKEN_REFUSAL_CODES`
+ * - token-forward: another writer's change of a held namespace, for the device to order
+ * - token-recall: give the token back now
+ */
+export type TokenNodeMessage =
+    | { type: "token-granted"; rid: number; token: string; namespaces: HeldNamespace[] }
+    | { type: "token-renewed"; rid: number; token: string }
+    | { type: "token-accepted"; rid: number; durable: TokenDurable[] }
+    | { type: "token-returned"; rid: number; durable: TokenDurable[] }
+    | { type: "token-fenced"; rid?: number; id: string; requested: string[] }
+    | { type: "token-refused"; rid: number; code: TokenRefusalCode; reason: string }
+    | { type: "token-forward"; id: string; address: string; change: Change }
+    | { type: "token-recall"; id: string };

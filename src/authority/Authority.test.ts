@@ -607,7 +607,7 @@ describe("createAuthority: the limit of unsaved changes", () => {
         expect(acks(writer.received)[3]).toMatchObject({ reason: `${NAMESPACE} holds 3 changes that are not saved yet`, code: "unsaved" });
         expect(acks(writer.received).at(-1)).toMatchObject({ result: "applied", revision: 4 });
         expect(authority.get("$.data.total")).toBe(5);
-        expect(vi.mocked(report)).toHaveBeenCalledWith("state-sync.authority", "Refusing writes to %s: %s changes are not saved yet", [NAMESPACE, 3]);
+        expect(vi.mocked(report)).toHaveBeenCalledWith("state-sync.authority", "Refusing writes to %s: %s changes are not saved yet, %s wait for the device that holds it", [NAMESPACE, 3, 0]);
         expect(vi.mocked(report)).toHaveBeenCalledWith("state-sync.authority", "Accepting writes to %s again: %s changes are not saved yet", [NAMESPACE, 0]);
     });
 
