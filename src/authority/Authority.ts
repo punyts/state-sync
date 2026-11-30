@@ -3,7 +3,7 @@ import { createStore, type Store } from "@punyts/state";
 import { applyChange, copyJson } from "../Apply.js";
 import type { Change, JsonValue, RevisedChange } from "../Change.js";
 import { type AckMessage, type HelloMessage, type RequestErrorCode, type RequestStatus, type SyncMessage, type SyncRequest } from "../Messages.js";
-import { SERVER_PATH, isAtOrBelow, isSyncPath } from "../Paths.js";
+import { SERVER_PATH, isAtOrBelow, isChangePath } from "../Paths.js";
 import { syncSnapshot } from "../Snapshot.js";
 import { DEFAULT_SYNC_LIMITS, parseMessage, type SyncLimits } from "../Validate.js";
 import { createSyncWire, type SyncWire } from "../Wire.js";
@@ -329,7 +329,7 @@ interface RegisteredHandler {
 }
 
 /** The parent of a "$."-prefixed path; "$" for a top-level path */
-const parentOf = (path: string) => path.slice(0, path.lastIndexOf("."));
+const parentOf = (path: string) => path === "$" ? "$" : path.slice(0, path.lastIndexOf("."));
 
 const isComposite = (value: unknown) => typeof value === "object" && value !== null;
 
@@ -825,7 +825,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         if (holderOf(write.path) !== undefined) {
             throw new Error(`${write.path} of ${namespace} is held by a device: it orders every change there until its token ends`);
         }
-        if (!isSyncPath(write.path)) {
+        if (!isChangePath(write.path, write.op)) {
             throw new Error(`${write.path} is not a sync path`);
         }
         if (isAtOrBelow(write.path, SERVER_PATH) && serverKey === undefined) {
@@ -1189,7 +1189,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             if (!parsed.ok) {
                 return `a change at revision ${change.revision} of ${namespace} is not valid: ${parsed.error.message}`;
             }
-            if (!isSyncPath(change.path) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path)) {
+            if (!isChangePath(change.path, change.op) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path)) {
                 return `a device may not write ${change.path} of ${namespace}`;
             }
             const parent = parentOf(change.path);
@@ -1230,7 +1230,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             const within = gated?.has(change.id) === true
                 ? hold.patterns?.some((pattern) => mayTouch(pattern, pathSteps(change.path)))
                 : hold.patterns?.some((pattern) => patternCovers(pattern, change.path));
-            if (!isSyncPath(change.path) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path) || within !== true) {
+            if (!isChangePath(change.path, change.op) || isAtOrBelow(change.path, SERVER_PATH) || isSecret(change.path) || within !== true) {
                 return `a device may not write ${change.path} of ${namespace}`;
             }
             const parent = parentOf(change.path);

@@ -480,6 +480,35 @@ describe("createAuthority", () => {
     });
 });
 
+describe("createAuthority: a replace of the root", () => {
+    it("should write the whole state as one change at one revision and send it to clients", async () => {
+        // Arrange
+        const { authority, join } = await setup();
+        const client = join(0);
+        await settle();
+
+        // Act
+        const at = authority.write({ path: "$", op: "replace", value: { data: { total: 5 } } });
+        await settle();
+
+        // Assert
+        expect(at).toBe(1);
+        expect(authority.state()).toEqual({ data: { total: 5 } });
+        expect(client.received).toContainEqual(expect.objectContaining({ type: "changes", changes: [expect.objectContaining({ path: "$", op: "replace", revision: 1 })] }));
+    });
+
+    it("should refuse a set of the root", async () => {
+        // Arrange
+        const { authority } = await setup();
+
+        // Act
+        const write = () => authority.write({ path: "$", op: "set", value: {} });
+
+        // Assert
+        expect(write).toThrow(/not a sync path/);
+    });
+});
+
 describe("createAuthority: durability", () => {
     /** Storage whose saves wait until released, counting them */
     const slowStorage = () => {

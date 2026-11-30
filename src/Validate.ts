@@ -1,6 +1,6 @@
 import { CHANGE_OPS, type ChangeOp } from "./Change.js";
 import { PROTOCOL_VERSIONS, REJECTION_CODES, REQUEST_STATUSES, isRejectionCode, type ErrorMessage, type RequestStatus, type SyncErrorCode, type SyncMessage } from "./Messages.js";
-import { isSyncPath } from "./Paths.js";
+import { isChangePath } from "./Paths.js";
 
 /** The bounds parseMessage holds a message to */
 export interface SyncLimits {
@@ -146,11 +146,14 @@ const checkChange = (value: unknown, where: string, limits: SyncLimits, revised:
     }
     checkString(value.id, `${where}.id`, limits.maxIdLength);
     const path = checkString(value.path, `${where}.path`, limits.maxPathLength);
-    if (!isSyncPath(path)) {
-        fail(`${where}.path is not a sync path`);
-    }
     if (!CHANGE_OPS.includes(value.op as ChangeOp)) {
         fail(`${where}.op must be one of ${CHANGE_OPS.join(", ")}`);
+    }
+    if (!isChangePath(path, value.op as string)) {
+        fail(`${where}.path is not a sync path`);
+    }
+    if (path === "$" && !isPlainObject(value.value)) {
+        fail(`${where}.value of a replace of $ must be an object`);
     }
     if (value.op === "delete") {
         if ("value" in value) {

@@ -18,6 +18,27 @@ const createParents = (store: Store<any>, path: string, options?: WriteOptions):
     }
 };
 
+//branches a replace of the root keeps: they never sync
+const KEPT_AT_ROOT = new Set(["runtime", "server"]);
+
+/** Replaces every synced branch of the state with the value's, in the value's key order; $.runtime and $.server stay */
+const replaceRoot = (store: Store<any>, value: unknown, options?: WriteOptions): void => {
+    if (!isComposite(value) || Array.isArray(value)) {
+        throw new Error("a replace of $ needs an object");
+    }
+    const current = store.get("$") as Record<string, unknown> | undefined;
+    for (const key of Object.keys(current ?? {})) {
+        if (!KEPT_AT_ROOT.has(key)) {
+            store.delete(`$.${key}`, options);
+        }
+    }
+    for (const [key, next] of Object.entries(value as Record<string, unknown>)) {
+        if (!KEPT_AT_ROOT.has(key)) {
+            store.set(`$.${key}`, next as any, options);
+        }
+    }
+};
+
 /**
  * Applies a change to a store with the store's own methods: set with set, replace with replace (set when the path or
  * the value is not an object or array), merge with apply (set when nothing is there to merge into) and delete with delete. The value is copied first, so the
@@ -34,6 +55,10 @@ export const applyChange = (
     options?: WriteOptions
 ): void => {
     const value = copyJson<any>(change.value);
+    if (change.path === "$") {
+        replaceRoot(store, value, options);
+        return;
+    }
     if (change.op !== "delete") {
         createParents(store, change.path, options);
     }

@@ -36,3 +36,15 @@ export const isSyncPath = (path: string): boolean => {
     }
     return !isAtOrBelow(path, RUNTIME_PATH);
 };
+
+/** The path of the whole state: only a replace may change it, and it keeps `$.server` and `$.runtime` */
+export const ROOT_PATH = "$";
+
+/**
+ * True when a change of the op may be made at the path: a sync path, or the root for a replace, which swaps every
+ * synced branch of the state for the value's in one change and one revision
+ * @param path
+ * @param op
+ */
+export const isChangePath = (path: string, op: string): boolean =>
+    isSyncPath(path) || (path === ROOT_PATH && op === "replace");

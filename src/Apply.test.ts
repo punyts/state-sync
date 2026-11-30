@@ -88,4 +88,15 @@ describe("applyChange", () => {
 
         expect(listener).toHaveBeenCalledWith("$.data.total", 11, 10, "update", "sync");
     });
+
+    it("should replace every synced branch for a replace of the root, keeping $.runtime and $.server", () => {
+        // Arrange
+        const store = createStore<any>({ data: { total: 1 }, app: { page: 2 }, runtime: { open: true }, server: { key: "k" } });
+
+        // Act
+        applyChange(store, { path: "$", op: "replace", value: { "@part": { id: "p1" }, data: { total: 3 } } });
+
+        // Assert
+        expect(store.get("$")).toEqual({ runtime: { open: true }, server: { key: "k" }, "@part": { id: "p1" }, data: { total: 3 } });
+    });
 });

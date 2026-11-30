@@ -16,7 +16,7 @@ import type {
     TokenTakeMessage,
     WriteTokenClaims
 } from "./Messages.js";
-import { SERVER_PATH, isAtOrBelow, isSyncPath } from "./Paths.js";
+import { SERVER_PATH, isAtOrBelow, isChangePath } from "./Paths.js";
 import type { SyncTransport, TransportConnection, TransportHandlers } from "./Transport.js";
 import { DEFAULT_SYNC_LIMITS, parseMessage, type SyncLimits } from "./Validate.js";
 import { createSyncWire, wireTypeOf, type SyncWire } from "./Wire.js";
@@ -301,7 +301,7 @@ export const createTokenDevice = (options: TokenDeviceOptions): TokenDevice => {
             if (space === undefined || this.phase !== "held") {
                 throw new Error(`token ${this.id} does not hold ${address}`);
             }
-            if (!isSyncPath(change.path) || isAtOrBelow(change.path, SERVER_PATH) || !space.patterns.some((pattern) => patternHolds(pattern, change.path))) {
+            if (!isChangePath(change.path, change.op) || isAtOrBelow(change.path, SERVER_PATH) || !space.patterns.some((pattern) => patternHolds(pattern, change.path))) {
                 throw new Error(`token ${this.id} does not cover ${change.path} of ${address}`);
             }
             return this.place(space, { ...change, base: change.base ?? space.revision } as Change);

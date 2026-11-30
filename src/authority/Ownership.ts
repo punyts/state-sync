@@ -24,8 +24,9 @@ export interface OwnershipRecord {
 export interface OwnershipStore {
     get(address: string): Promise<OwnershipRecord | undefined>;
     /**
-     * Takes ownership: when nobody owns the namespace, when the owner's lease ran out (a takeover), or when `fromEpoch`
-     * is the current epoch (a handoff). Undefined when refused
+     * Takes ownership: when nobody owns the namespace, when the owner's lease ran out (a takeover), when the record names
+     * `node` already (a namespace another node gave it by name), or when `fromEpoch` is the current epoch (a handoff).
+     * Undefined when refused
      */
     take(address: string, node: string, leaseMs: number, fromEpoch?: number): Promise<OwnershipRecord | undefined>;
     /** Renews the owner's lease; false when the node no longer owns the namespace at that epoch */
@@ -77,7 +78,7 @@ export const createMemoryOwnershipStore = (now: () => number = Date.now): Owners
         get: async (address) => records.get(address),
         take: async (address, node, leaseMs, fromEpoch) => {
             const current = records.get(address);
-            const free = current === undefined || current.leaseUntil <= now() || (fromEpoch !== undefined && current.epoch === fromEpoch);
+            const free = current === undefined || current.leaseUntil <= now() || current.node === node || (fromEpoch !== undefined && current.epoch === fromEpoch);
             if (!free) {
                 return undefined;
             }
@@ -97,7 +98,7 @@ export const createMemoryOwnershipStore = (now: () => number = Date.now): Owners
 };
 
 /** Epoch storage in memory, for tests: it keeps copies and refuses saves from older epochs */
-export const createMemoryEpochStorage = (): EpochStorage & { epochOf: (address: string) => number } => {
+export const createMemoryEpochStorage = (): EpochStorage & { epochOf: (address: string) => number; addresses: (prefix: string) => Promise<string[]> } => {
     const namespaces = new Map<string, { stored: StoredNamespace; epoch: number }>();
     return {
         load: async (address) => {
@@ -126,7 +127,9 @@ export const createMemoryEpochStorage = (): EpochStorage & { epochOf: (address: 
                 namespaces.set(address, { stored: structuredClone(stored), epoch });
             }
         },
-        epochOf: (address) => namespaces.get(address)?.epoch ?? 0
+        epochOf: (address) => namespaces.get(address)?.epoch ?? 0,
+        //the addresses saved under a prefix, in order
+        addresses: async (prefix) => [...namespaces.keys()].filter((address) => address.startsWith(prefix)).sort()
     };
 };
 

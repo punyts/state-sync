@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **A node may take an ownership record already in its own name** (docs/design/statenet-seed.md, stage 1). The
+  memory `OwnershipStore`'s `take` succeeds when the record names the taking node, under a new epoch, so a node
+  that asked for a namespace and was handed it is not refused by its own record. Covered by Magnetic's
+  `src/statenet/LocalClaims.test.ts`.
 - **The device's store in IndexedDB** (docs/design/state-definitions-and-instances.md, offline).
   `openIndexedDbLocalStore(namespaces, options)` opens a `LocalStore` over IndexedDB: it reads the given namespaces'
   parts when it opens, serves reads from memory and writes through in order; a refused write is reported and goes to

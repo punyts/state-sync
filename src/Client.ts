@@ -15,7 +15,7 @@ import {
     type SyncRequest,
     type WelcomeMessage
 } from "./Messages.js";
-import { SERVER_PATH, isAtOrBelow, isSyncPath } from "./Paths.js";
+import { SERVER_PATH, isAtOrBelow, isChangePath } from "./Paths.js";
 import { forgetNamespace, type LocalStore } from "./LocalStore.js";
 import type { SyncTransport, TransportConnection } from "./Transport.js";
 import { parseMessage, type SyncLimits } from "./Validate.js";
@@ -685,7 +685,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             report(CATEGORY, "Queued %s local changes of %s: %s", [changes.length, namespace, changes.map((change) => change.path).join(", ")]);
         }
         for (const local of changes) {
-            if (!isSyncPath(local.path) || isAtOrBelow(local.path, SERVER_PATH)) {
+            if (!isChangePath(local.path, local.op) || isAtOrBelow(local.path, SERVER_PATH)) {
                 continue;
             }
             if (isLocal(local.path)) {
