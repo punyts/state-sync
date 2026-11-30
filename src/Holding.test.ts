@@ -118,6 +118,26 @@ describe("a device's write tokens", () => {
         device.close();
     });
 
+    it("should give the token back without what it ordered in the same task when discarded", async () => {
+        // Arrange
+        const key = await createDeviceKey();
+        const node = fakeNode();
+        const device = deviceOf(key);
+        node.attach(device);
+        const held = await device.take({ scope: WHOLE });
+
+        // Act
+        held.order(ADDRESS, { id: "c1", path: "$.data.notes.n1", op: "set", value: "Hello" });
+        const end = await held.discard();
+        await settle();
+
+        // Assert
+        expect(end).toEqual({ result: "returned" });
+        expect(node.saved).toEqual([]);
+        expect(node.sent.map((message) => message.type)).toEqual(["token-take", "token-return"]);
+        device.close();
+    });
+
     it("should keep ordering while offline, keep what it ordered across a reload, and send it when connected again", async () => {
         // Arrange: the device took the token, then lost its link
         const key = await createDeviceKey();

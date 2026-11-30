@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **`HeldToken.discard` gives a token back without what it ordered** (docs/design/statenet-seed.md, stage 2).
+  The changes ordered in the same task and not yet sent are dropped before the token is returned, so a batch that
+  throws part way lands nothing. Covered by `src/Holding.test.ts`.
 - **A node may take an ownership record already in its own name** (docs/design/statenet-seed.md, stage 1). The
   memory `OwnershipStore`'s `take` succeeds when the record names the taking node, under a new epoch, so a node
   that asked for a namespace and was handed it is not refused by its own record. Covered by Magnetic's

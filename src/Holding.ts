@@ -78,6 +78,12 @@ export interface HeldToken {
     transport(address: string, after?: SyncTransport): SyncTransport;
     /** Gives the token back with what was not sent, when connected; resolves when the node answered */
     return(): Promise<TokenEnd>;
+    /**
+     * Gives the token back without what was ordered and not sent yet: for a step that failed half way, so that none of
+     * it lands. Changes are streamed a microtask after they are ordered, so a step that orders synchronously and
+     * discards in the same task sends nothing
+     */
+    discard(): Promise<TokenEnd>;
     /** Resolves when the token ended */
     ended(): Promise<TokenEnd>;
 }
@@ -438,6 +444,13 @@ export const createTokenDevice = (options: TokenDeviceOptions): TokenDevice => {
             }
             void this.giveBack();
             return this.ended();
+        };
+
+        discard = (): Promise<TokenEnd> => {
+            for (const space of this.spaces.values()) {
+                space.unsent = [];
+            }
+            return this.return();
         };
 
         /** Sends the rest with the token back (or, fenced, as requests); again on the next connection when the link drops */
