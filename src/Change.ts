@@ -25,9 +25,18 @@ export interface Change {
     base: number;
 }
 
+/**
+ * A change with who made it: a person or agent id, never a name, set by the node that orders it from the writer's session
+ * or write token (docs/design/statenet-write-token.md, "Actor"). A client never sets it: a change it sends with one is not
+ * valid. Absent for a change no one signed in made: the node's own server logic, or an authority without access checks
+ */
+export type ActedChange = Change & { actor?: string };
+
 /** A change the authority accepted, with the revision it was given (1 or more) */
 export interface RevisedChange extends Change {
     revision: number;
+    /** Who made it, set by the node that ordered it (`ActedChange`) */
+    actor?: string;
     /** A change at an ephemeral path (a pointer, presence), which nothing stores and the watermark never waits for */
     ephemeral?: true;
 }

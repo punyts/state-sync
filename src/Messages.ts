@@ -248,6 +248,8 @@ export interface WriteTokenClaims {
     readonly device: string;
     /** Who took it */
     readonly subject: string;
+    /** The agent that took it for the subject, by id: the actor of the changes ordered under it */
+    readonly agent?: string;
     /** The permission entry it was granted from; none for the owner's own token. Revoking the entry recalls it */
     readonly entry?: string;
     /** The owner's token epoch at the node when it was taken */

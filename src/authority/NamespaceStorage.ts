@@ -18,6 +18,8 @@ export interface StoredRequest {
     clientId: string;
     /** The access subject that sent it */
     by: string;
+    /** Who made it (its subject, or the agent acting for it): the actor of the change when it is approved */
+    actor?: string;
     /** The permission entries its right rested on: revoking one ends it */
     chain: string[];
     /** When it was made and when it expires, in milliseconds since the epoch */

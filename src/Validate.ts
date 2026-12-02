@@ -140,11 +140,14 @@ const checkChange = (value: unknown, where: string, limits: SyncLimits, revised:
         return fail(`${where} must be an object`);
     }
     const required = revised ? ["id", "path", "op", "base", "revision"] : ["id", "path", "op", "base"];
-    checkKeys(value, where, required, revised ? ["value", "ephemeral"] : ["value"]);
+    checkKeys(value, where, required, revised ? ["value", "ephemeral", "actor"] : ["value"]);
     if (revised && "ephemeral" in value && value.ephemeral !== true) {
         fail(`${where}.ephemeral must be true`);
     }
     checkString(value.id, `${where}.id`, limits.maxIdLength);
+    if (revised && "actor" in value) {
+        checkString(value.actor, `${where}.actor`, limits.maxIdLength);
+    }
     const path = checkString(value.path, `${where}.path`, limits.maxPathLength);
     if (!CHANGE_OPS.includes(value.op as ChangeOp)) {
         fail(`${where}.op must be one of ${CHANGE_OPS.join(", ")}`);

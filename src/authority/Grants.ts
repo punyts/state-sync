@@ -212,7 +212,15 @@ const lifeOf = (claims: GrantClaims): { lasts: number; requestMs?: number } => {
 export interface Access {
     readonly subject: string;
     readonly grant?: string;
+    /**
+     * The agent acting for the subject, by its id, when the session is an agent's: access is still checked as the
+     * subject's, and the changes it makes name the agent as their actor
+     */
+    readonly agent?: string;
 }
+
+/** Who a change made with an access is by: its agent when an agent acts, else its subject; undefined without access */
+export const actorOf = (access: Access | undefined): string | undefined => access?.agent ?? access?.subject;
 
 /** What `checkAccess` answers when the right holds */
 export interface AccessAllowed {

@@ -85,7 +85,7 @@ export const projectChange = (change: RevisedChange, prefix: string): RevisedCha
         return change;
     }
     const rest = under.slice(path.length);
-    const base = { id: change.id, path: prefix, base: change.base, revision: change.revision, ...(change.ephemeral === true ? { ephemeral: true as const } : {}) };
+    const base = { id: change.id, path: prefix, base: change.base, revision: change.revision, ...(change.ephemeral === true ? { ephemeral: true as const } : {}), ...(change.actor === undefined ? {} : { actor: change.actor }) };
     if (change.op === "delete") {
         return { ...base, op: "delete" };
     }

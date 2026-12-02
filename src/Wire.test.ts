@@ -18,7 +18,10 @@ const MESSAGES: SyncMessage[] = [
     { type: "welcome", namespace: "alice.notes", revision: 7, changes: [{ revision: 7, id: UUID, path: "$.data.total", op: "merge", value: { a: 1 }, base: 6 }] },
     { type: "changes", changes: [
         { revision: 8, id: "c1", path: "$.app.pointer", op: "set", value: { x: 1, y: -2 }, base: 7, ephemeral: true },
-        { revision: 9, id: "c2", path: "$.data.gone", op: "delete", base: 8 }
+        { revision: 9, id: "c2", path: "$.data.gone", op: "delete", base: 8 },
+        { revision: 10, id: "c7", path: "$.data.total", op: "set", value: 3, base: 9, actor: "1000000007" },
+        { revision: 11, id: "c8", path: "$.data.gone", op: "delete", base: 10, actor: "agent-3" },
+        { revision: 12, id: "c9", path: "$.app.pointer", op: "set", value: null, base: 11, ephemeral: true, actor: "1000000007" }
     ] },
     { type: "durable", revision: 9 },
     { type: "change", change: { id: UUID, path: "$.data.total", op: "replace", value: [1, "two", null, true], base: 9 } },

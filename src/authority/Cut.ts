@@ -73,7 +73,7 @@ export const cutTo = (address: string, pattern: PathPattern): Cut => {
             }
             const value = pick(rest, change.value);
             if (value === undefined) {
-                return { id: change.id, path: change.path, op: "delete", base: change.base, revision: change.revision, ...(change.ephemeral === true ? { ephemeral: true as const } : {}) };
+                return { id: change.id, path: change.path, op: "delete", base: change.base, revision: change.revision, ...(change.ephemeral === true ? { ephemeral: true as const } : {}), ...(change.actor === undefined ? {} : { actor: change.actor }) };
             }
             return { ...change, value };
         },

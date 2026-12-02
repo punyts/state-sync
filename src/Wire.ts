@@ -16,9 +16,9 @@ import type { ParseResult, SyncLimits } from "./Validate.js";
  * - ack `[6, id, result, revision | null, reason | null, code | null, value?]`
  * - requested `[7, request]`, decided `[8, id, status, decidedAt, code | null, note | null]`
  * - approve `[9, id]`, reject `[10, id, note?]`, withdraw `[11, id]`, emit `[12, name, value?]`, undo `[13]`, redo `[14]`
- * - a change `[id, path, op, base, value?]`; a revised one `[revision, id, path, op, base, value?]`, its op plus 4 when
- *   ephemeral; a request `[id, path, op, base, by, mine, at, until, status, decidedAt | null, code | null, note | null,
- *   value?]`. Ops, results, statuses and codes are their index in their closed list.
+ * - a change `[id, path, op, base, value?]`; a revised one `[revision, id, path, op, base, actor?, value?]`, its op plus
+ *   4 when ephemeral and plus 8 when it carries an actor; a request `[id, path, op, base, by, mine, at, until, status,
+ *   decidedAt | null, code | null, note | null, value?]`. Ops, results, statuses and codes are their index in their closed list.
  *
  * Paths go by number: the first time this side sends a path it goes as `[number, path]` (numbers from 0, in order),
  * then as the number; past `MAX_WIRE_PATHS` a path goes as text. A change or request id that is a lowercase uuid goes as
@@ -46,6 +46,7 @@ const CODE = {
 
 const ACK_RESULTS: readonly AckResult[] = ["applied", "adjusted", "rejected", "requested", "passed"];
 const EPHEMERAL = 4;
+const ACTED = 8;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** One connection's sync wire: write a message to send, read what arrived */
@@ -144,8 +145,9 @@ export function createSyncWire(limits: Partial<SyncLimits> = {}): SyncWire {
     };
 
     const revisedOut = (change: RevisedChange): CborValue => {
-        const op = CHANGE_OPS.indexOf(change.op) + (change.ephemeral === true ? EPHEMERAL : 0);
+        const op = CHANGE_OPS.indexOf(change.op) + (change.ephemeral === true ? EPHEMERAL : 0) + (change.actor === undefined ? 0 : ACTED);
         const fields: CborValue[] = [change.revision, idOut(change.id), pathOut(change.path), op, change.base];
+        if (change.actor !== undefined) fields.push(change.actor);
         if (change.value !== undefined) fields.push(change.value);
         return fields;
     };
@@ -165,17 +167,21 @@ export function createSyncWire(limits: Partial<SyncLimits> = {}): SyncWire {
     };
 
     const revisedIn = (value: CborValue | undefined): Record<string, unknown> => {
-        const [revision, id, path, op, base, ...rest] = arrayOf(value, "a change", 5, 6);
-        const code = typeof op === "number" ? op : -1;
-        const ephemeral = code >= EPHEMERAL;
+        const [revision, id, path, op, base, ...rest] = arrayOf(value, "a change", 5, 7);
+        const code = typeof op === "number" && Number.isInteger(op) && op >= 0 && op < 2 * ACTED ? op : -1;
+        const acted = code >= ACTED;
+        const ephemeral = code % ACTED >= EPHEMERAL;
+        const [actor, ...values] = acted ? rest : [undefined, ...rest];
+        if (values.length > 1 || (acted && rest.length === 0)) return unreadable("a change's fields do not match its op");
         return {
             revision,
             id: idIn(id, "a change's id"),
             path: pathIn(path),
-            op: indexIn(CHANGE_OPS, ephemeral ? code - EPHEMERAL : op, "a change's op"),
+            op: indexIn(CHANGE_OPS, code < 0 ? op : code % EPHEMERAL, "a change's op"),
             base,
-            ...(rest.length === 1 && { value: rest[0] }),
-            ...(ephemeral && { ephemeral: true })
+            ...(values.length === 1 && { value: values[0] }),
+            ...(ephemeral && { ephemeral: true }),
+            ...(acted && { actor })
         };
     };
 

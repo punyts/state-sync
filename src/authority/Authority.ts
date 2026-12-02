@@ -1,7 +1,7 @@
 import { isReported, report } from "@punyts/core";
 import { createStore, type Store } from "@punyts/state";
 import { applyChange, copyJson } from "../Apply.js";
-import type { Change, JsonValue, RevisedChange } from "../Change.js";
+import type { ActedChange, Change, JsonValue, RevisedChange } from "../Change.js";
 import { type AckMessage, type HelloMessage, type RequestErrorCode, type RequestStatus, type SyncMessage, type SyncRequest } from "../Messages.js";
 import { SERVER_PATH, isAtOrBelow, isChangePath } from "../Paths.js";
 import { syncSnapshot } from "../Snapshot.js";
@@ -9,7 +9,7 @@ import { DEFAULT_SYNC_LIMITS, parseMessage, type SyncLimits } from "../Validate.
 import { createSyncWire, type SyncWire } from "../Wire.js";
 import { serialOf, type AppliedChange, type HistoryEntry, type NamespaceStorage, type StoredNamespace, type StoredRequest } from "./NamespaceStorage.js";
 import { mayTouch, pathSteps, patternCovers, type PathPattern } from "@punyts/state";
-import { checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
+import { actorOf, checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
 import { decryptServerBranch, encryptServerBranch } from "./ServerCrypto.js";
 
 /** The error codes an authority sends besides those of parseMessage (which also refuses another protocol version) */
@@ -173,7 +173,8 @@ export interface HeldSave {
 }
 
 /** A write made by server logic */
-export type ServerWrite = Pick<Change, "path" | "op" | "value">;
+/** A write of the node's own code; `actor` names the person or agent it writes for, absent for the node's own logic */
+export type ServerWrite = Pick<Change, "path" | "op" | "value"> & { readonly actor?: string };
 
 export interface Authority {
     readonly namespace: string;
@@ -207,13 +208,14 @@ export interface Authority {
      * copy of the state, each must be in the part (or, one in `gated`, touch it), at a sync path that is not server-only or secret, have its parent,
      * and pass the change handlers unchanged (but those in `gated`). Changes already applied are skipped
      */
-    checkFold: (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>) => string | undefined;
+    checkFold: (hold: AuthorityHold, changes: readonly ActedChange[], gated?: ReadonlySet<string>) => string | undefined;
     /**
      * Changes the device holding a part ordered, folded into the namespace's history under its next revisions: applied,
      * logged, saved and pushed to every client. Checked whole first (`checkFold`, which throws), and put back whole when
-     * applying fails. Returns the revision of each; a change applied already keeps its revision
+     * applying fails. Each is logged as by its `actor`, which the node sets (the token's holder, or the writer of a change it
+     * forwarded). Returns the revision of each; a change applied already keeps its revision
      */
-    fold: (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>) => number[];
+    fold: (hold: AuthorityHold, changes: readonly ActedChange[], gated?: ReadonlySet<string>) => number[];
     /**
      * Why changes the device holding the namespace ordered cannot be accepted, or undefined when they can: tried in
      * order on a copy of the state, each must follow the revision before it, be at a sync path that is not
@@ -225,7 +227,8 @@ export interface Authority {
     /**
      * Changes the device holding the namespace ordered, at its revisions: each applied, logged and pushed to every
      * client as the authority's own. They are checked whole first (`check`), which throws before anything is applied,
-     * and a failure while applying puts everything back, so a batch lands whole or not at all. Returns the revision
+     * and a failure while applying puts everything back, so a batch lands whole or not at all. Each is logged as by its
+     * `actor`, which the node sets as for `fold`. Returns the revision
      */
     accept: (changes: readonly RevisedChange[], gated?: ReadonlySet<string>) => number;
     /** The namespace as it is saved, for the holder's node to save it with others in one batch */
@@ -284,9 +287,9 @@ export interface Authority {
     /** Resolves when every pending save is done */
     flush: () => Promise<void>;
     /** Undoes the newest change of the history, as a client's `undo` does; the revision it wrote, undefined when there was none */
-    undo: () => number | undefined;
+    undo: (actor?: string) => number | undefined;
     /** Writes the newest undone change again, as a client's `redo` does; the revision it wrote, undefined when there was none */
-    redo: () => number | undefined;
+    redo: (actor?: string) => number | undefined;
     /** Copies of the changes that can be undone, oldest first */
     history: () => HistoryEntry[];
     /** Closes every connection */
@@ -702,7 +705,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             return;
         }
         const at = now();
-        const request: StoredRequest = { change: copyJson<Change>(received), clientId: session.clientId, by, chain: [...allowed.chain], at, until: Math.min(at + (allowed.requestMs ?? lifeMs), allowed.lasts), status: "pending" };
+        const actor = actorOf(session.access);
+        const request: StoredRequest = { change: copyJson<Change>(received), clientId: session.clientId, by, ...(actor === undefined ? {} : { actor }), chain: [...allowed.chain], at, until: Math.min(at + (allowed.requestMs ?? lifeMs), allowed.lasts), status: "pending" };
         requests.set(received.id, request);
         scheduleSave();
         if (isReported(CATEGORY)) {
@@ -751,7 +755,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             return endRequest(request, "rejected", { decidedBy: access.subject, code: "invalid" });
         }
         //pushed to every session, the requester's too: the change arrives as any change does
-        const revised = commit(change);
+        const revised = commit(change, undefined, undefined, request.actor);
         rememberApplied(change.id, revised.revision);
         const ended = endRequest(request, "approved", { decidedBy: access.subject, revision: revised.revision });
         runApplied(revised, request.clientId);
@@ -783,13 +787,17 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             : undefined;
     };
 
-    /** Applies an accepted change at the next revision, logs it and pushes it to every welcomed session but the writer */
-    /** Applies and logs a change; pushes it to the other clients unless `batch` collects it for one push */
-    const commit = (change: Change, writer?: Session, batch?: RevisedChange[]): RevisedChange => {
+    /**
+     * Applies and logs a change as by `actor` (an actor the change carries is dropped); pushes it to every welcomed
+     * session but the writer unless `batch` collects it for one push
+     */
+    const commit = (change: Change, writer?: Session, batch?: RevisedChange[], actor?: string): RevisedChange => {
         applyChange(store, change);
         revision++;
         const passing = isEphemeral(change.path);
-        const revised: RevisedChange = passing ? { ...copyJson<Change>(change), revision, ephemeral: true } : { ...copyJson<Change>(change), revision };
+        const { actor: _given, ...plain } = copyJson<ActedChange>(change);
+        const acted: ActedChange = actor === undefined ? plain : { ...plain, actor };
+        const revised: RevisedChange = passing ? { ...acted, revision, ephemeral: true } : { ...acted, revision };
         log.push(revised);
         if (log.length > logLength) {
             log.splice(0, log.length - logLength);
@@ -853,14 +861,14 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 serverBranch(write.value, namespace);
             }
             //server-only: no revision, so clients never see a gap
-            applyChange(store, write);
+            applyChange(store, write.value === undefined ? { path: write.path, op: write.op } : { path: write.path, op: write.op, value: write.value });
             scheduleSave();
             return undefined;
         }
         const change: Change = write.value === undefined
             ? { id: globalThis.crypto.randomUUID(), path: write.path, op: write.op, base: revision }
             : { id: globalThis.crypto.randomUUID(), path: write.path, op: write.op, value: copyJson(write.value), base: revision };
-        const at = commit(change, undefined, batch).revision;
+        const at = commit(change, undefined, batch, write.actor).revision;
         if (isReported(CATEGORY)) {
             report(CATEGORY, "Server wrote %s %s in %s at revision %s", [change.op, change.path, namespace, at]);
         }
@@ -1034,7 +1042,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         const kept = historyLength > 0 && !isEphemeral(change.path);
         const before = kept ? (store.get(change.path) as JsonValue | undefined) : undefined;
         const beforeCopy = before === undefined ? undefined : copyJson<JsonValue>(before);
-        const revised = commit(change, session);
+        const revised = commit(change, session, undefined, actorOf(session.access));
         const at = revised.revision;
         if (kept) {
             remember({ change: copyJson<RevisedChange>(revised), existed: beforeCopy !== undefined, ...(beforeCopy === undefined ? {} : { before: beforeCopy }) });
@@ -1059,15 +1067,16 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Puts a value back at a path, or removes it, as a server write: no server logic runs for it */
-    const rewrite = (path: string, existed: boolean, value: JsonValue | undefined): number | undefined => {
+    const rewrite = (path: string, existed: boolean, value: JsonValue | undefined, actor: string | undefined): number | undefined => {
         if (!existed && store.get(path) === undefined) {
             return undefined;
         }
-        return serverWrite(existed ? { path, op: "set", value: copyJson<JsonValue>(value as JsonValue) } : { path, op: "delete" });
+        const by = actor === undefined ? {} : { actor };
+        return serverWrite(existed ? { path, op: "set", value: copyJson<JsonValue>(value as JsonValue), ...by } : { path, op: "delete", ...by });
     };
 
     /** Moves the newest entry of one stack to the other, writing what its path held before; the revision written */
-    const travel = (from: HistoryEntry[], to: HistoryEntry[], verb: string): number | undefined => {
+    const travel = (from: HistoryEntry[], to: HistoryEntry[], verb: string, actor: string | undefined): number | undefined => {
         const newest = from[from.length - 1];
         if (newest !== undefined && holderOf(newest.change.path) !== undefined) {
             return undefined;
@@ -1077,7 +1086,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             return undefined;
         }
         const now = store.get(entry.change.path) as JsonValue | undefined;
-        const at = rewrite(entry.change.path, entry.existed, entry.before);
+        const at = rewrite(entry.change.path, entry.existed, entry.before, actor);
         to.push({ change: entry.change, existed: now !== undefined, ...(now === undefined ? {} : { before: copyJson<JsonValue>(now) }) });
         dirty = true;
         scheduleSave();
@@ -1085,8 +1094,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         return at;
     };
 
-    const undo = () => travel(history, undone, "Undid");
-    const redo = () => travel(undone, history, "Redid");
+    const undo = (actor?: string) => travel(history, undone, "Undid", actor);
+    const redo = (actor?: string) => travel(undone, history, "Redid", actor);
 
     const onEmit = (session: Session, name: string, value: JsonValue | undefined) => {
         for (const handler of [...emitHandlers]) {
@@ -1153,10 +1162,10 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                     return;
                 }
                 if (message.type === "undo") {
-                    undo();
+                    undo(actorOf(session.access));
                 }
                 else {
-                    redo();
+                    redo(actorOf(session.access));
                 }
                 return;
             }
@@ -1184,7 +1193,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 return `a change at revision ${change.revision} of ${namespace} does not follow revision ${expect}`;
             }
             expect = change.revision;
-            const { revision: _revision, ephemeral: _ephemeral, ...plain } = change;
+            const { revision: _revision, ephemeral: _ephemeral, actor: _actor, ...plain } = change;
             const parsed = parseMessage({ type: "change", change: plain }, limits);
             if (!parsed.ok) {
                 return `a change at revision ${change.revision} of ${namespace} is not valid: ${parsed.error.message}`;
@@ -1216,12 +1225,13 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Why changes a device holding a part ordered cannot be folded in, tried in order on a copy of the state */
-    const checkFolded = (hold: AuthorityHold, changes: readonly Change[], gated?: ReadonlySet<string>): string | undefined => {
+    const checkFolded = (hold: AuthorityHold, changes: readonly ActedChange[], gated?: ReadonlySet<string>): string | undefined => {
         const trial: Store<any> = createStore(copyJson(store.get("$")));
-        for (const change of changes) {
-            if (typeof change?.id === "string" && applied.has(change.id)) {
+        for (const acted of changes) {
+            if (typeof acted?.id === "string" && applied.has(acted.id)) {
                 continue;
             }
+            const { actor: _actor, ...change } = acted;
             const parsed = parseMessage({ type: "change", change }, limits);
             if (!parsed.ok) {
                 return `a change of ${namespace} is not valid: ${parsed.error.message}`;
@@ -1363,7 +1373,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                         return known;
                     }
                     const { id, path, op } = change;
-                    const at = commit(change.value === undefined ? { id, path, op, base: revision } : { id, path, op, value: change.value, base: revision }, undefined, batch).revision;
+                    const at = commit(change.value === undefined ? { id, path, op, base: revision } : { id, path, op, value: change.value, base: revision }, undefined, batch, change.actor).revision;
                     rememberApplied(id, at);
                     return at;
                 })
@@ -1389,7 +1399,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                         continue;
                     }
                     const { id, path, op, base } = change;
-                    commit(change.value === undefined ? { id, path, op, base } : { id, path, op, value: change.value, base }, undefined, batch);
+                    commit(change.value === undefined ? { id, path, op, base } : { id, path, op, value: change.value, base }, undefined, batch, change.actor);
                     rememberApplied(id, revision);
                 }
             });

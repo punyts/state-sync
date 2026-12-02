@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased
+- **Each accepted change names its actor** (docs/design/statenet-write-token.md, Decisions 2026-12-01).
+  `RevisedChange.actor` is a person or agent id the authority sets: from the session's access (`actorOf`: `Access.agent`
+  when an agent acts for the subject, else the subject), a server write's `actor` (`ServerWrite.actor`), the
+  requester of an approved request (`StoredRequest.actor`), the session that sent `undo` or `redo`
+  (`undo(actor?)`, `redo(actor?)`), and for a device's changes the actor its node put on them (`ActedChange` for
+  `fold` and `checkFold`; `accept` takes it from each change). A client cannot set it: a client change has no place
+  for it, and `submit` and `order` refuse a change carrying one as `invalid`. `Relay` and `Cut` projections keep it.
+  The wire carries it on a revised change (op plus 8, the actor after `base`), still protocol 4; `Validate` admits it on
+  revised changes only. `WriteTokenClaims.agent` names an agent that took a token. Tests: `src/authority/Actor.test.ts`,
+  `src/Wire.test.ts`.
 - **`HeldToken.discard` gives a token back without what it ordered** (docs/design/statenet-seed.md, stage 2).
   The changes ordered in the same task and not yet sent are dropped before the token is returned, so a batch that
   throws part way lands nothing. Covered by `src/Holding.test.ts`.

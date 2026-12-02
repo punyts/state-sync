@@ -30,7 +30,10 @@ interface Change {
     value?: JsonValue;                            // absent for delete
     base: number;                                 // the authority revision the client was at
 }
-interface RevisedChange extends Change { revision: number }   // accepted by the authority, 1 or more
+interface RevisedChange extends Change {
+    revision: number;                             // accepted by the authority, 1 or more
+    actor?: string;                               // who made it: a person or agent id, set by the node
+}
 ```
 
 - `set` writes the value at the path, `replace` writes it and removes keys it does not have, `merge` writes the keys of
@@ -38,6 +41,13 @@ interface RevisedChange extends Change { revision: number }   // accepted by the
 - A path is a sync path (`isSyncPath`) when it is a valid `$.`-prefixed store path other than `$`, with no wildcard and
   no `__proto__`, `prototype` or `constructor` segment, and not at or below `$.runtime`. `$.server` paths are valid: an
   app server relays them to the statenet. Capture and the authority keep them from browsers.
+- **Actor.** Every accepted change names who made it (`actor`, a person or agent id, never a name), set by the
+  authority, never by the client: from the session's `Access` (`actorOf`: its `agent` when an agent acts for the
+  subject, else the subject), from a server write's `actor`, from the requester of an approved request, from the
+  session that undid or redid, and for a device's changes from what its node set (`ActedChange`). A client's change
+  has no place for one on the wire, and a change handed to `submit` or `order` with one is `invalid`. Changes of
+  the node's own logic, and of an authority without access checks, have none. The actor is in the log, the history,
+  the saved namespace and every `changes` message.
 
 ## Messages
 
@@ -85,7 +95,9 @@ the same checks. Text that is not a `hello` or an `error` is `invalid-message`, 
 
 - A message is an array `[code, …fields]` in a fixed order, with no field names: welcome 2, changes 3, durable 4,
   change 5, ack 6, requested 7, decided 8, approve 9, reject 10, withdraw 11, emit 12, undo 13, redo 14. Ops, ack results, request
-  statuses and rejection codes go as their index in their closed list; an ephemeral change's op is its index plus 4.
+  statuses and rejection codes go as their index in their closed list; an ephemeral change's op is its index plus 4,
+  and one that carries an actor its index plus 8, with the actor after `base` (`[revision, id, path, op, base,
+  actor?, value?]`).
 - A path goes the first time as `[number, path]`, numbered from 0 by the side that sends it, then as the number;
   past `MAX_WIRE_PATHS` (4,096) a side sends paths as text. The numbers last as long as the connection: a second hello
   on it keeps them. A number never sent, or a new path out of order, is `invalid-message`.
