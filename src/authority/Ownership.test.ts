@@ -29,6 +29,19 @@ const cluster = (clock: () => number = Date.now, extra: Partial<OwnerNodeOptions
 };
 
 describe("OwnerNode", () => {
+    it("should name a plain host's authority as clients say hello, keeping the dots of a dotted name", async () => {
+        // Arrange
+        const { node } = cluster();
+        const a = node("a");
+        await a.write("4/model/common.party.person", change("$.data.log.first", 0));
+
+        // Act
+        const authority = await a.authorityOf("4/model/common.party.person");
+
+        // Assert
+        expect(authority?.namespace).toBe("4.model.common.party.person");
+    });
+
     it("should order no change twice and lose none during a handoff, and land the writes sent meanwhile after it, in order", async () => {
         // Arrange
         const { node, ownership } = cluster();

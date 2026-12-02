@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a dotted name keeps its dots in a plain host's namespace.** The plain host of an `OwnerNode` without one of its
+  own names an address's authority by turning `/` into `.` and keeps the dots of a step (`4/model/common.party.person`
+  is `4.model.common.party.person`, as clients say hello), where it turned them into `_` before. Test: `src/authority/Ownership.test.ts`.
 - **Each accepted change names its actor** (docs/design/statenet-write-token.md, Decisions 2026-12-01).
   `RevisedChange.actor` is a person or agent id the authority sets: from the session's access (`actorOf`: `Access.agent`
   when an agent acts for the subject, else the subject), a server write's `actor` (`ServerWrite.actor`), the
