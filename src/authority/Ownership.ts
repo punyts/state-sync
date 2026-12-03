@@ -278,6 +278,11 @@ export interface OwnerNodeOptions {
      * one that may only request waits as a request (`AuthorityOptions.access`); every write is let in without it
      */
     readonly access?: (address: string) => GrantContext;
+    /**
+     * How many client changes a plain authority keeps to undo, by address (`AuthorityOptions.history`); none without it.
+     * A person's instance keeps the same window here as on the server that runs its app, so undo works through a relay
+     */
+    readonly history?: (address: string) => number | undefined;
     /** Tells when this node starts or stops owning a namespace, with the epoch */
     readonly onOwner?: (address: string, owning: boolean, epoch: number) => void;
     readonly renewEveryMs?: number;
@@ -294,18 +299,21 @@ interface Hosted {
 }
 
 /** Plain authorities over epoch storage, one per namespace: the host of an owner node that has none of its own */
-function plainHost(storage: EpochStorage, initial: (address: string) => { [key: string]: JsonValue }, access?: (address: string) => GrantContext): NamespaceHost {
+function plainHost(storage: EpochStorage, initial: (address: string) => { [key: string]: JsonValue }, access?: (address: string) => GrantContext, history?: (address: string) => number | undefined): NamespaceHost {
     const running = new Map<string, Promise<Authority>>();
     return {
         authority: (address, epoch) => {
             let found = running.get(address);
             if (found === undefined) {
+                const kept = history?.(address);
                 found = createAuthority({
                     //the sync name of an address, as every client of it says hello: '/' becomes '.', and a dotted name keeps its dots
                     namespace: address.split("/").map((segment) => segment.replace(/[^A-Za-z0-9_.-]+/g, "_")).join("."),
                     storage: { load: () => storage.load(address), save: (_namespace, stored) => storage.save(address, stored, epoch) },
                     initial: initial(address),
                     createParents: true,
+                    //the catch-up log is as long as the history, so a client further behind gets a snapshot
+                    ...(kept === undefined ? {} : { history: kept, logLength: kept }),
                     ...(access === undefined ? {} : { access: { address, context: () => access(address) } })
                 });
                 running.set(address, found);
@@ -351,7 +359,7 @@ export class OwnerNode implements NodePeer {
         if (options.host === undefined && options.storage === undefined) {
             throw new Error("An owner node needs a host or an epoch storage");
         }
-        this.host = options.host ?? plainHost(options.storage as EpochStorage, (address) => options.initial?.(address) ?? {}, options.access);
+        this.host = options.host ?? plainHost(options.storage as EpochStorage, (address) => options.initial?.(address) ?? {}, options.access, options.history);
     }
 
     /** The namespaces this node owns now */

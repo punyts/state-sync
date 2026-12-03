@@ -5,6 +5,7 @@ import type { NamespaceHost, OwnerNodeOptions, WriteOutcome } from "./Ownership.
 import { createAuthority } from "./Authority.js";
 import type { Authority } from "./Authority.js";
 import { createRelay } from "./Relay.js";
+import { connectJson } from "../__fixtures__/Wired.js";
 import type { RelayListener, Upstream } from "./Relay.js";
 
 const ADDRESS = "alice/notes/user";
@@ -40,6 +41,23 @@ describe("OwnerNode", () => {
 
         // Assert
         expect(authority?.namespace).toBe("4.model.common.party.person");
+    });
+
+    it("should give a plain host's authority the history its address asks for, so a client's change can be undone", async () => {
+        // Arrange
+        const { node } = cluster(Date.now, { history: (address) => (address === ADDRESS ? 5 : undefined) });
+        const a = node("a");
+        await a.write(ADDRESS, change("$.data.log.first", 0));
+        const authority = (await a.authorityOf(ADDRESS)) as Authority;
+        const session = connectJson(authority, () => undefined, () => undefined);
+        session.receive(JSON.stringify({ type: "hello", namespace: authority.namespace, revision: 0, clientId: "c", protocol: 4 }));
+        session.receive(JSON.stringify({ type: "change", change: change("$.data.log.first", 1) }));
+
+        // Act
+        authority.undo();
+
+        // Assert
+        expect(authority.get("$.data.log.first")).toBe(0);
     });
 
     it("should order no change twice and lose none during a handoff, and land the writes sent meanwhile after it, in order", async () => {

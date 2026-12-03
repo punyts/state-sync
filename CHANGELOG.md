@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- **Ephemeral values are never stored on the device** (docs/design/instance-layers-and-history.md). `SyncClientOptions.ephemeral`
+  (and `setPaths({ ephemeral })`) names paths whose changes are sent while online and dropped while offline, never kept
+  in the saved outbox; the saved confirmed state leaves them out, and every path the authority marked ephemeral too.
+  A state saved without values it had is saved at revision 0, so the next start gets a snapshot. Unsent ephemeral
+  changes fold and go at most `ephemeralEveryMs` apart (33 ms by default); the newest always goes. Test:
+  `src/Client.meta.test.ts`.
+- **A relay keeps only the newest value of an ephemeral path.** An older entry of its log at the path takes the newest
+  value, so a listener caught up from the log replays every revision and no older value stays in memory. Test:
+  `src/authority/Relay.test.ts`.
+- **`noHistory` keeps paths out of undo, and stored history is trimmed on load.** `AuthorityOptions.noHistory` lists
+  paths whose changes are applied, pushed and saved but never undone, and do not clear the undone changes; stored
+  history is filtered by it (and by the ephemeral and secret paths) and cut to `history` when the authority starts.
+  `OwnerNodeOptions.history` gives a plain host's authorities a history by address, with a catch-up log as long. Tests:
+  `src/authority/History.test.ts`, `src/authority/Ownership.test.ts`.
 - **Fix: a dotted name keeps its dots in a plain host's namespace.** The plain host of an `OwnerNode` without one of its
   own names an address's authority by turning `/` into `.` and keeps the dots of a step (`4/model/common.party.person`
   is `4.model.common.party.person`, as clients say hello), where it turned them into `_` before. Test: `src/authority/Ownership.test.ts`.

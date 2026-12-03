@@ -148,6 +148,32 @@ describe("createRelay", () => {
         keeper.close();
     });
 
+    it("should keep only the newest value of an ephemeral path in its cache, and still catch a listener up in order", async () => {
+        // Arrange
+        const authority = await createAuthority({ namespace: "owner.app", storage: createMemoryNamespaceStorage(), initial: { data: { cursor: 0, other: 0 } }, ephemeral: ["$.data.cursor"] });
+        const relay = createRelay(createAuthorityUpstream(async (address) => (address === ADDRESS ? authority : undefined)), { sweep: false });
+        const keeper = relay.subscribe(ADDRESS, "$", 0, follower("$").listener);
+        authority.write({ path: "$.data.other", op: "set", value: 1 });
+        await tick();
+        const start = authority.revision();
+
+        // Act
+        authority.write({ path: "$.data.cursor", op: "set", value: 1 });
+        authority.write({ path: "$.data.cursor", op: "set", value: 2 });
+        authority.write({ path: "$.data.cursor", op: "set", value: 3 });
+        const late = follower("$");
+        late.state.revision = start;
+        relay.subscribe(ADDRESS, "$", start, late.listener);
+        await tick();
+
+        // Assert
+        const replayed = late.state.welcomes.flatMap((welcome) => ("changes" in welcome ? welcome.changes.map((change) => change.value) : []));
+        expect(replayed).toEqual([3, 3, 3]);
+        expect(late.seen).toEqual([start + 1, start + 2, start + 3]);
+        expect(late.state.gaps).toBe(0);
+        keeper.close();
+    });
+
     it("should subscribe again from its own revision when upstream skips a batch, so its listeners miss nothing", async () => {
         // Arrange: an upstream that loses one batch on the way
         const node = await owner();

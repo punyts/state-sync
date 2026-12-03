@@ -200,8 +200,12 @@ client.start();
   `local: ["$.app.panel.open"]` keeps a change at or below a path on the device: it is never sent, it is kept in the
   local store's `local` part, and it is laid over the confirmed state and outbox on every load. `secret` sends a
   change only while online, drops it offline, and never writes it to the local store or the confirmed state; the
-  authority answers it `passed`. `client.setPaths({ local?, secret? })` replaces either list, for a host that learns
-  them from a document.
+  authority answers it `passed`. `client.setPaths({ local?, secret?, ephemeral? })` replaces any of the lists, for a
+  host that learns them from a document.
+- **Ephemeral paths** (a node's `@transient`, docs/design/instance-layers-and-history.md). `ephemeral: ["$.app.cursor"]`
+  sends a change only while online, drops it offline and never saves it in the outbox; the saved confirmed state
+  leaves these paths out, and every path the authority marked ephemeral, at revision 0 when it left something out, so
+  the next start gets a snapshot. Unsent ephemeral changes fold and go at most `ephemeralEveryMs` (33 ms) apart.
 - **Undo and redo.** `client.undo()` and `client.redo()` ask the authority to step its history back or forward
   (`AuthorityOptions.history`); they return false while not online. The result arrives as changes.
 
@@ -294,8 +298,9 @@ wss.on("connection", (socket) => {
   docs/design/state-definitions-and-instances.md); 0, the default, keeps none. A client's `undo` writes back what the
   newest change's path held before it and `redo` writes the undone change again, both as server writes: every client
   gets them as changes and no server logic runs. A new client change clears what was undone. Ephemeral and secret
-  changes are never kept. The history is saved with the namespace, and a change that falls out of it stays in the
-  state. With `access`, only a session that may write `$` may undo or redo. `authority.undo()`, `authority.redo()`
+  changes are never kept, nor changes at `noHistory` paths (a node's `@history = "none"`), which are saved but never
+  undone. The history is saved with the namespace, filtered and trimmed to `history` when the authority starts, and a
+  change that falls out of it stays in the state. With `access`, only a session that may write `$` may undo or redo. `authority.undo()`, `authority.redo()`
   and `authority.history()` do the same from the server.
 - `authority.revision()`, `authority.state()` (a copy, `$.server` included), `authority.get(path)` (a copy of one value)
   and `authority.close()` (closes every connection).

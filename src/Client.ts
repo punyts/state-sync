@@ -94,6 +94,15 @@ export interface SyncClientOptions {
      * the visible store until the page closes
      */
     secret?: readonly string[];
+    /**
+     * Paths whose values are never stored (a node's `@transient`, an app's `ephemeral` paths): a change at or below one
+     * is sent while online and dropped while offline, never kept in the saved outbox, and left out of the saved
+     * confirmed state, as is every change the authority marks ephemeral. Unsent changes at these paths fold, and they
+     * are sent at most `ephemeralEveryMs` apart (33 ms, 30 a second, by default); the newest value always goes
+     */
+    ephemeral?: readonly string[];
+    /** The least wait between two sends of only ephemeral changes; 33 ms by default */
+    ephemeralEveryMs?: number;
 }
 
 export interface SyncClient {
@@ -117,11 +126,11 @@ export interface SyncClient {
     /** Takes back a pending request of this client's; false when not online */
     withdraw: (id: string) => boolean;
     /**
-     * Replaces the local and secret paths (`SyncClientOptions.local`, `.secret`), for a host that learns them from a
-     * document after the client started; a kind left out stays as it is. Kept local changes no longer at a local path
-     * are forgotten
+     * Replaces the local, secret and ephemeral paths (`SyncClientOptions.local`, `.secret`, `.ephemeral`), for a host
+     * that learns them from a document after the client started; a kind left out stays as it is. Kept local changes no
+     * longer at a local path are forgotten
      */
-    setPaths: (paths: { local?: readonly string[]; secret?: readonly string[] }) => void;
+    setPaths: (paths: { local?: readonly string[]; secret?: readonly string[]; ephemeral?: readonly string[] }) => void;
     /** Asks the authority to undo the newest change of the namespace's history; false when not online */
     undo: () => boolean;
     /** Asks the authority to write the newest undone change again; false when not online */
@@ -134,7 +143,12 @@ interface OutboxEntry {
     sent: boolean;
     /** At a secret path: never saved, and dropped when the connection closes */
     secret?: true;
+    /** At an ephemeral path: never saved, dropped when the connection closes, and sent at a limited rate */
+    ephemeral?: true;
 }
+
+/** True for an entry that is never saved and is dropped when the connection closes */
+const isFleeting = (entry: OutboxEntry) => entry.secret === true || entry.ephemeral === true;
 
 /** Compiles path patterns; a text that is not one throws */
 const patternsOf = (sources: readonly string[] | undefined): PathPattern[] =>
@@ -153,6 +167,24 @@ const defaultBackoff = (attempt: number) => Math.min(30_000, 500 * 2 ** attempt)
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * A copy of a state without the values at or below the paths `covered` is true for: what the local store keeps of a
+ * confirmed state that holds ephemeral values
+ */
+const withoutCovered = (value: JsonValue, path: string, covered: (path: string) => boolean): JsonValue => {
+    if (!isRecord(value)) {
+        return copyJson(value);
+    }
+    const kept: Record<string, JsonValue> = {};
+    for (const [key, inner] of Object.entries(value as Record<string, JsonValue>)) {
+        const at = `${path}.${key}`;
+        if (!covered(at)) {
+            kept[key] = withoutCovered(inner, at, covered);
+        }
+    }
+    return kept;
+};
 
 const isConfirmedPart = (value: unknown): value is { state: SyncState; revision: number } =>
     isRecord(value) &&
@@ -175,6 +207,14 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
     let secretPatterns = patternsOf(options.secret);
     const isLocal = (path: string) => localPatterns.some((pattern) => patternCovers(pattern, path));
     const isSecret = (path: string) => secretPatterns.some((pattern) => patternCovers(pattern, path));
+    let ephemeralPatterns = patternsOf(options.ephemeral);
+    //the paths of changes the authority marked ephemeral, which the saved confirmed state leaves out too
+    const heardEphemeral = new Set<string>();
+    const isEphemeral = (path: string) =>
+        ephemeralPatterns.some((pattern) => patternCovers(pattern, path)) || [...heardEphemeral].some((heard) => isAtOrBelow(path, heard));
+    const ephemeralEveryMs = options.ephemeralEveryMs ?? 33;
+    let lastEphemeralSend = Number.NEGATIVE_INFINITY;
+    let ephemeralTimer: ReturnType<typeof setTimeout> | undefined;
 
     let confirmed: Store<any> = createStore({});
     let revision = 0;
@@ -251,8 +291,13 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             return;
         }
         const parts: [keyof typeof dirty, () => JsonValue][] = [
-            ["confirmed", () => ({ state: copyJson(confirmed.get("$")), revision })],
-            ["outbox", () => outbox.filter((entry) => entry.secret !== true).map(({ change }) => copyJson(change))],
+            ["confirmed", () => {
+                const whole = confirmed.get("$") as JsonValue;
+                const kept = withoutCovered(whole, "$", isEphemeral);
+                //a state saved without its ephemeral values is no state at the revision: the next hello asks for a snapshot, which has them
+                return { state: kept, revision: JSON.stringify(kept) === JSON.stringify(whole) ? revision : 0 };
+            }],
+            ["outbox", () => outbox.filter((entry) => !isFleeting(entry)).map(({ change }) => copyJson(change))],
             ["local", () => copyJson<JsonValue>(locals as unknown as JsonValue)]
         ];
         let failed = false;
@@ -356,12 +401,45 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         send({ type: "hello", namespace, revision, clientId, protocol: PROTOCOL_VERSION });
     };
 
+    /** Sends the unsent changes; when every one of them is ephemeral, no sooner than `ephemeralEveryMs` after the last such send */
+    const sendSoon = () => {
+        const unsent = outbox.filter((entry) => !entry.sent);
+        if (unsent.length === 0) {
+            return;
+        }
+        if (unsent.some((entry) => entry.ephemeral !== true)) {
+            sendOutbox();
+            return;
+        }
+        if (ephemeralTimer !== undefined) {
+            return;
+        }
+        const wait = lastEphemeralSend + ephemeralEveryMs - Date.now();
+        if (wait <= 0) {
+            sendOutbox();
+            return;
+        }
+        ephemeralTimer = setTimeout(() => {
+            ephemeralTimer = undefined;
+            if (welcomed) {
+                sendOutbox();
+            }
+        }, wait);
+    };
+
     const sendOutbox = () => {
+        if (ephemeralTimer !== undefined) {
+            clearTimeout(ephemeralTimer);
+            ephemeralTimer = undefined;
+        }
         const sent: string[] = [];
         for (const entry of outbox) {
             if (!entry.sent) {
                 send({ type: "change", change: entry.change });
                 entry.sent = true;
+                if (entry.ephemeral === true) {
+                    lastEphemeralSend = Date.now();
+                }
                 sent.push(entry.change.path);
             }
         }
@@ -393,8 +471,8 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
     const dropped = () => {
         report(CATEGORY, "The connection to the authority of %s closed", [namespace]);
         closeConnection();
-        //a secret goes to the authority only while online: what was not acked is not sent again
-        outbox = outbox.filter((entry) => entry.secret !== true);
+        //a secret or ephemeral value goes to the authority only while online: what was not acked is not sent again
+        outbox = outbox.filter((entry) => !isFleeting(entry));
         for (const entry of outbox) {
             entry.sent = false;
         }
@@ -416,6 +494,9 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             for (const change of message.changes ?? []) {
                 if (change.revision > revision) {
                     applyChange(confirmed, change);
+                    if (change.ephemeral === true) {
+                        heardEphemeral.add(change.path);
+                    }
                     revision = change.revision;
                 }
                 //an outbox change that reached the authority before the connection dropped is confirmed now
@@ -463,6 +544,9 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
                 return;
             }
             applyChange(confirmed, change);
+            if (change.ephemeral === true) {
+                heardEphemeral.add(change.path);
+            }
             revision = change.revision;
             markDirty("confirmed");
             removeFromOutbox(change.id);
@@ -700,6 +784,16 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
                 }
                 continue;
             }
+            if (transport && isEphemeral(local.path)) {
+                //sent while online only; an unsent one is replaced by the newer value at or above its path
+                if (welcomed) {
+                    if (local.op !== "merge") {
+                        outbox = outbox.filter((entry) => entry.sent || !isAtOrBelow(entry.change.path, local.path));
+                    }
+                    outbox.push({ change: { ...local, base: revision }, sent: false, ephemeral: true });
+                }
+                continue;
+            }
             if (!transport) {
                 //standalone: the local store is the authority, so a change is confirmed at once
                 applyChange(confirmed, local);
@@ -715,7 +809,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             markDirty("outbox");
         }
         if (welcomed) {
-            sendOutbox();
+            sendSoon();
         }
         reportStatus();
     };
@@ -794,6 +888,10 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
                 clearTimeout(timer);
                 timer = undefined;
             }
+            if (ephemeralTimer !== undefined) {
+                clearTimeout(ephemeralTimer);
+                ephemeralTimer = undefined;
+            }
             unsubscribe?.();
             unsubscribe = undefined;
             closeConnection();
@@ -806,7 +904,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         state: () => ({
             state: copyJson(confirmed.get("$")),
             revision,
-            outbox: outbox.filter((entry) => entry.secret !== true).map(({ change }) => copyJson<Change>(change))
+            outbox: outbox.filter((entry) => !isFleeting(entry)).map(({ change }) => copyJson<Change>(change))
         }),
         emit: (name, value) => {
             if (!welcomed) {
@@ -833,6 +931,10 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             }
             if (paths.secret !== undefined) {
                 secretPatterns = patternsOf(paths.secret);
+            }
+            if (paths.ephemeral !== undefined) {
+                ephemeralPatterns = patternsOf(paths.ephemeral);
+                markDirty("confirmed");
             }
         }
     };

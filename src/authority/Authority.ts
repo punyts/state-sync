@@ -73,6 +73,12 @@ export interface AuthorityOptions {
      */
     history?: number;
     /**
+     * Paths kept out of the undo history ("$."-prefixed, "*" matching one segment; a node's `@history: "none"`), such
+     * as a scroll position or a selection: a change at or below one is applied, pushed and saved like any other, but is
+     * never kept to undo, and a stored history entry at one is dropped on load
+     */
+    noHistory?: readonly string[];
+    /**
      * The most changes held that are not saved yet; 10000 by default. While a save does not land (a node with no link to
      * its aggregate), changes are held; past this many a client change is rejected and a server write throws, ephemeral
      * changes excepted, until a save lands. A refusal tries a failed save again
@@ -395,7 +401,10 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     //counts every change to what is saved, so a storage tells a save sent again from a new one
     let serial = stored === undefined ? 0 : serialOf(stored);
     const historyLength = Math.max(0, options.history ?? 0);
-    const history: HistoryEntry[] = historyLength === 0 ? [] : (stored?.history ?? []).slice(-historyLength);
+    const noHistory = [...(options.noHistory ?? []), ...(options.ephemeral ?? []), ...(options.secret ?? [])].map(patternOf);
+    const keepsHistory = (path: string) => !noHistory.some((pattern) => patternCovers(pattern, path));
+    //a stored history longer than the window (saved before a definition added @history, or under a longer one) is trimmed
+    const history: HistoryEntry[] = historyLength === 0 ? [] : (stored?.history ?? []).filter((entry) => keepsHistory(entry.change.path)).slice(-historyLength);
     //the changes undone, newest last, which redo writes again; a new client change clears them
     let undone: HistoryEntry[] = [];
     const requestOptions = options.requests ?? {};
@@ -1039,7 +1048,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             ack(session, { id: received.id, result: "rejected", reason: missing, code: "invalid" });
             return;
         }
-        const kept = historyLength > 0 && !isEphemeral(change.path);
+        //a change kept out of history (ephemeral, secret, `@history: "none"`) leaves the undone changes as they are
+        const kept = historyLength > 0 && keepsHistory(change.path);
         const before = kept ? (store.get(change.path) as JsonValue | undefined) : undefined;
         const beforeCopy = before === undefined ? undefined : copyJson<JsonValue>(before);
         const revised = commit(change, session, undefined, actorOf(session.access));

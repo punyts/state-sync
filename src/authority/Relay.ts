@@ -408,6 +408,26 @@ export const createRelay = (upstream: Upstream, options: RelayOptions = {}): Rel
         }, options.node === undefined ? undefined : { subject: options.node });
     };
 
+    /**
+     * Keeps only the newest value of an ephemeral path in the cache's log: an older ephemeral change at the same path
+     * takes the newest one's value, so a listener caught up from the log replays its revisions in order and ends at the
+     * same state, and no older value of the path stays in memory
+     */
+    const forgetOlderValues = (log: RevisedChange[], change: RevisedChange) => {
+        for (const kept of log) {
+            if (kept.ephemeral !== true || kept.path !== change.path) {
+                continue;
+            }
+            kept.op = change.op;
+            if (change.value === undefined) {
+                delete kept.value;
+            }
+            else {
+                kept.value = copyJson(change.value);
+            }
+        }
+    };
+
     /** Takes changes from upstream into the cache and passes them on; a gap subscribes again from the cache's revision */
     const accept = (entry: Entry, batch: RelayBatch, catchingUp: boolean) => {
         if (batch.epoch !== undefined && batch.epoch !== entry.epoch) {
@@ -435,6 +455,9 @@ export const createRelay = (upstream: Upstream, options: RelayOptions = {}): Rel
         }
         for (const change of fresh) {
             applyTo(entry.root, change);
+            if (change.ephemeral === true) {
+                forgetOlderValues(entry.log, change);
+            }
             entry.log.push(copyJson(change));
         }
         if (entry.log.length > logLength) {

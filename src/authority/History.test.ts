@@ -116,6 +116,42 @@ describe("createAuthority with history", () => {
         expect(reloaded.authority.get("$.app.title")).toBe("A");
     });
 
+    it("should apply and save a change kept out of history without undoing it or clearing what was undone", async () => {
+        // Arrange
+        const storage = createMemoryNamespaceStorage();
+        const authority = await createAuthority({ namespace: NAMESPACE, storage, initial: copyJson(STATE), history: 10, noHistory: ["$.app.panel"] });
+        const person = connectJson(authority, vi.fn(), vi.fn());
+        person.receive(JSON.stringify({ type: "hello", namespace: NAMESPACE, revision: 0, clientId: "c", protocol: 4 }));
+        person.receive(change("$.app.title", "A"));
+        authority.undo();
+
+        // Act
+        person.receive(change("$.app.panel.open", true));
+        const redone = authority.redo();
+        await authority.flush();
+
+        // Assert
+        expect(redone).toBeDefined();
+        expect(authority.get("$.app.title")).toBe("A");
+        expect(authority.history().map((entry) => entry.change.path)).toEqual(["$.app.title"]);
+        expect((await storage.load(NAMESPACE))?.state).toMatchObject({ app: { panel: { open: true } } });
+    });
+
+    it("should trim a stored history to the window and drop the entries of paths kept out of it on load", async () => {
+        // Arrange
+        const storage = createMemoryNamespaceStorage();
+        const { authority, join } = await setup(storage, 5);
+        const person = join();
+        for (const [path, value] of [["$.app.title", "A"], ["$.app.panel.open", true], ["$.app.title", "B"], ["$.app.title", "C"]] as const) person.session.receive(change(path, value));
+        await authority.flush();
+
+        // Act
+        const reloaded = await createAuthority({ namespace: NAMESPACE, storage, history: 3, noHistory: ["$.app.panel"] });
+
+        // Assert
+        expect(reloaded.history().map((entry) => entry.change.value)).toEqual(["A", "B", "C"]);
+    });
+
     it("should keep no history by default", async () => {
         // Arrange
         const { authority, join } = await setup(createMemoryNamespaceStorage(), 0);
