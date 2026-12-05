@@ -150,6 +150,35 @@ describe("OwnerNode", () => {
         expect(owners).toHaveLength(2);
     });
 
+    it("should renew every hosted lease in one call per interval, and release a namespace the store no longer gives it", async () => {
+        // Arrange
+        const inner = createMemoryOwnershipStore();
+        const calls: string[][] = [];
+        let dropped: string | undefined;
+        const ownership = { ...inner, renew: async (node: string, leases: readonly { address: string; epoch: number }[], leaseMs: number) => {
+            calls.push(leases.map((lease) => lease.address));
+            return (await inner.renew(node, leases, leaseMs)).filter((address) => address !== dropped);
+        } };
+        const a = new OwnerNode({ id: "a", ownership, storage: createMemoryEpochStorage(), link: () => undefined, initial: () => ({ data: { log: {} } }), renewEveryMs: 20 });
+        const addresses = ["u1/a1/one", "u1/a1/two", "u1/a1/three"];
+        for (const address of addresses) {
+            await a.write(address, change("$.data.log.x", 1));
+        }
+
+        // Act
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        const renewedTogether = calls.every((call) => call.length === 3);
+        dropped = "u1/a1/two";
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await a.stop();
+
+        // Assert
+        expect(calls.length).toBeGreaterThan(1);
+        expect(renewedTogether).toBe(true);
+        expect(a.owned()).toEqual([]);
+        expect(calls.at(-1)).toEqual(["u1/a1/one", "u1/a1/three"]);
+    });
+
     it("should take over the namespaces of a node that is gone once their leases run out, and not before", async () => {
         // Arrange
         let clock = 5_000_000;

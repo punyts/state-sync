@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **An owner node renews all its leases in one call.** `OwnershipStore.renew(node, leases, leaseMs)` takes every
+  `Lease` (`{ address, epoch }`) a node hosts and gives the addresses it still owns; `OwnerNode` keeps one timer for
+  them (every third of the lease), skips a tick while a renewal runs, and releases a namespace left out of the answer.
+  A timer and a store write per namespace saturated Postgres with a few thousand namespaces. Breaking:
+  `renew(address, node, epoch, leaseMs): Promise<boolean>` is gone. Test: `Ownership.test.ts` "should renew every
+  hosted lease in one call per interval, and release a namespace the store no longer gives it".
 - **Ephemeral values are never stored on the device** (docs/design/instance-layers-and-history.md). `SyncClientOptions.ephemeral`
   (and `setPaths({ ephemeral })`) names paths whose changes are sent while online and dropped while offline, never kept
   in the saved outbox; the saved confirmed state leaves them out, and every path the authority marked ephemeral too.

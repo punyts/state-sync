@@ -29,8 +29,17 @@ export interface OwnershipStore {
      * Undefined when refused
      */
     take(address: string, node: string, leaseMs: number, fromEpoch?: number): Promise<OwnershipRecord | undefined>;
-    /** Renews the owner's lease; false when the node no longer owns the namespace at that epoch */
-    renew(address: string, node: string, epoch: number, leaseMs: number): Promise<boolean>;
+    /**
+     * Renews the leases of every namespace one node hosts, in one call, and gives the addresses the node still owns at
+     * their epochs: one it lost is left out
+     */
+    renew(node: string, leases: readonly Lease[], leaseMs: number): Promise<string[]>;
+}
+
+/** A namespace a node hosts, at the epoch it took it under */
+export interface Lease {
+    readonly address: string;
+    readonly epoch: number;
 }
 
 /**
@@ -86,14 +95,14 @@ export const createMemoryOwnershipStore = (now: () => number = Date.now): Owners
             records.set(address, next);
             return next;
         },
-        renew: async (address, node, epoch, leaseMs) => {
+        renew: async (node, leases, leaseMs) => leases.flatMap(({ address, epoch }) => {
             const current = records.get(address);
             if (current === undefined || current.node !== node || current.epoch !== epoch) {
-                return false;
+                return [];
             }
             records.set(address, { ...current, leaseUntil: now() + leaseMs });
-            return true;
-        }
+            return [address];
+        })
     };
 };
 
@@ -295,7 +304,6 @@ interface Hosted {
     /** False while handing off: writes queue for the new owner */
     ordering: boolean;
     readonly queue: QueuedWrite[];
-    timer?: ReturnType<typeof setInterval>;
 }
 
 /** Plain authorities over epoch storage, one per namespace: the host of an owner node that has none of its own */
@@ -348,6 +356,9 @@ export class OwnerNode implements NodePeer {
     private readonly host: NamespaceHost;
     private readonly leaseMs: number;
     private stopped = false;
+    /** One timer renews every hosted namespace's lease in one call, so the store sees one write per interval */
+    private renewTimer?: ReturnType<typeof setInterval>;
+    private renewing = false;
     private readonly now: () => number;
     /** Namespaces a device holds the write token of: never handed off or moved until it ends */
     private readonly pinned = new Set<string>();
@@ -538,6 +549,10 @@ export class OwnerNode implements NodePeer {
     /** Stops: every hosted namespace is released (its lease left to run out, as when a node is lost) */
     async stop(): Promise<void> {
         this.stopped = true;
+        if (this.renewTimer !== undefined) {
+            clearInterval(this.renewTimer);
+            this.renewTimer = undefined;
+        }
         await Promise.all([...this.hosted].map(([address, hosted]) => this.release(address, hosted)));
     }
 
@@ -578,16 +593,7 @@ export class OwnerNode implements NodePeer {
         }
         report(CATEGORY, "Node %s owns %s under epoch %s%s, its authority started in %s ms", [this.id, address, epoch, handoff === undefined ? "" : ` from a handoff at revision ${handoff.revision}`, Math.round((performance.now() - start) * 10) / 10]);
         this.options.onOwner?.(address, true, epoch);
-        hosted.timer = setInterval(() => {
-            void this.options.ownership.renew(address, this.id, epoch, this.leaseMs).then((still) => {
-                if (!still && this.hosted.get(address) === hosted) {
-                    // lost ownership: stop ordering at once
-                    report(CATEGORY, "Node %s lost its lease of %s under epoch %s", [this.id, address, epoch]);
-                    void this.release(address, hosted);
-                }
-            }, () => undefined);
-        }, this.options.renewEveryMs ?? Math.max(10, this.leaseMs / 3));
-        (hosted.timer as { unref?: () => void }).unref?.();
+        this.startRenewing();
         // the writes that waited during the handoff land first, in the order they arrived
         for (const { change, access, done } of handoff?.queued ?? []) {
             done(await this.order(address, hosted, change, access));
@@ -610,10 +616,41 @@ export class OwnerNode implements NodePeer {
         }
     }
 
-    private async release(address: string, hosted: Hosted): Promise<void> {
-        if (hosted.timer !== undefined) {
-            clearInterval(hosted.timer);
+    /** Starts the node's renewal timer once */
+    private startRenewing(): void {
+        if (this.renewTimer !== undefined || this.stopped) {
+            return;
         }
+        this.renewTimer = setInterval(() => void this.renewAll(), this.options.renewEveryMs ?? Math.max(10, this.leaseMs / 3));
+        (this.renewTimer as { unref?: () => void }).unref?.();
+    }
+
+    /** Renews every hosted lease in one call; a namespace the store no longer gives this node is released. A tick that finds the last renewal still running is skipped */
+    private async renewAll(): Promise<void> {
+        if (this.renewing || this.hosted.size === 0) {
+            return;
+        }
+        this.renewing = true;
+        const held = [...this.hosted];
+        try {
+            const still = new Set(await this.options.ownership.renew(this.id, held.map(([address, hosted]) => ({ address, epoch: hosted.epoch })), this.leaseMs));
+            for (const [address, hosted] of held) {
+                if (!still.has(address) && this.hosted.get(address) === hosted) {
+                    // lost ownership: stop ordering at once
+                    report(CATEGORY, "Node %s lost its lease of %s under epoch %s", [this.id, address, hosted.epoch]);
+                    void this.release(address, hosted);
+                }
+            }
+        }
+        catch {
+            // the store is unreachable: the next tick tries again, and the leases run out if it stays so
+        }
+        finally {
+            this.renewing = false;
+        }
+    }
+
+    private async release(address: string, hosted: Hosted): Promise<void> {
         if (this.hosted.get(address) !== hosted) {
             return;
         }
