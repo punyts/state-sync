@@ -120,8 +120,20 @@ export const scopeOf = (scope: unknown): ReadScope | undefined => {
 /** Whether patterns hold a namespace whole: its device orders every change of it */
 export const holdsWhole = (patterns: readonly PathPattern[]): boolean => patterns.some((pattern) => pattern.steps.length === 0);
 
+/** Each scope read once: a token over a seed holds thousands of namespaces, and each asks for its patterns */
+const readScopes = new WeakMap<object, ReadScope | undefined>();
+
 /** The patterns a token holds of a namespace; empty for one it does not cover */
-export const heldPatterns = (claims: Pick<WriteTokenClaims, "scope">, address: string): readonly PathPattern[] => scopeOf(claims.scope)?.namespaces.get(address) ?? [];
+export const heldPatterns = (claims: Pick<WriteTokenClaims, "scope">, address: string): readonly PathPattern[] => {
+    const scope: unknown = claims.scope;
+    if (scope === null || typeof scope !== "object") {
+        return [];
+    }
+    if (!readScopes.has(scope)) {
+        readScopes.set(scope, scopeOf(scope));
+    }
+    return readScopes.get(scope)?.namespaces.get(address) ?? [];
+};
 
 /**
  * Whether two scopes overlap: an address both cover with patterns that overlap, an address of one under a prefix of the

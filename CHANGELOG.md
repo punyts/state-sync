@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a write token's scope is read once.** `heldPatterns` read the token's whole scope for each namespace, so
+  taking a token over a seed of 2523 namespaces blocked for about three seconds; it now keeps each scope's reading.
+  Covered by the write token tests.
 - **An owner node renews all its leases in one call.** `OwnershipStore.renew(node, leases, leaseMs)` takes every
   `Lease` (`{ address, epoch }`) a node hosts and gives the addresses it still owns; `OwnerNode` keeps one timer for
   them (every third of the lease), skips a tick while a renewal runs, and releases a namespace left out of the answer.
