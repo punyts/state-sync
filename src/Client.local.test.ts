@@ -108,10 +108,51 @@ describe("createSyncClient with a local store", () => {
             expect(localStore.read(NAMESPACE, "outbox")).toEqual([]);
         });
 
+        it("should save the confirmed state once at once and once at the end of the wait for many changes from the authority", async () => {
+            // Arrange
+            const network = createFakeNetwork(NAMESPACE, { state: copyJson(STATE) });
+            const localStore = createMemoryLocalStore();
+            const write = vi.spyOn(localStore, "write");
+            open({ transport: network.transport, localStore, confirmedSaveEveryMs: 1500 });
+            await network.settle();
+            await new Promise((resolve) => setTimeout(resolve, 1510));
+            write.mockClear();
+
+            // Act: ten changes, each in a task of its own, within the wait
+            for (let page = 2; page <= 11; page++) {
+                network.write({ path: "$.app.page", op: "set", value: page });
+                await network.settle();
+            }
+            const saves = write.mock.calls.filter(([, part]) => part === "confirmed").length;
+            await new Promise((resolve) => setTimeout(resolve, 1510));
+
+            // Assert
+            expect(saves).toBe(1);
+            expect(write.mock.calls.filter(([, part]) => part === "confirmed")).toHaveLength(2);
+            expect(localStore.read(NAMESPACE, "confirmed")).toEqual({ state: { app: { page: 11 }, data: { total: 10 } }, revision: 11 });
+        });
+
+        it("should save a confirmed state that waits on stop", async () => {
+            // Arrange
+            const network = createFakeNetwork(NAMESPACE, { state: copyJson(STATE) });
+            const localStore = createMemoryLocalStore();
+            const { client } = open({ transport: network.transport, localStore, confirmedSaveEveryMs: 60_000 });
+            await network.settle();
+            network.write({ path: "$.app.page", op: "set", value: 2 });
+            network.write({ path: "$.app.page", op: "set", value: 3 });
+            await network.settle();
+
+            // Act
+            client.stop();
+
+            // Assert
+            expect(localStore.read(NAMESPACE, "confirmed")).toEqual({ state: { app: { page: 3 }, data: { total: 10 } }, revision: 3 });
+        });
+
         it("should save changes from the authority", async () => {
             const network = createFakeNetwork(NAMESPACE, { state: copyJson(STATE) });
             const localStore = createMemoryLocalStore();
-            open({ transport: network.transport, localStore });
+            open({ transport: network.transport, localStore, confirmedSaveEveryMs: 0 });
             await network.settle();
 
             network.write({ path: "$.app.page", op: "set", value: 4 });
@@ -153,7 +194,7 @@ describe("createSyncClient with a local store", () => {
         it("should report a failed save, keep running in memory and clear the flag on the next good save", async () => {
             const network = createFakeNetwork(NAMESPACE, { state: copyJson(STATE) });
             const { local, control } = createFullableStore();
-            const { store, client, onStatus } = open({ transport: network.transport, localStore: local });
+            const { store, client, onStatus } = open({ transport: network.transport, localStore: local, confirmedSaveEveryMs: 0 });
             await network.settle();
 
             control.full = true;

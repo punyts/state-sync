@@ -151,7 +151,7 @@ describe("createSyncClient with ephemeral paths", () => {
         // Arrange
         const network = createFakeNetwork(NAMESPACE, { state: copyJson(STATE) });
         const localStore = createMemoryLocalStore();
-        const { store } = open({ transport: network.transport, localStore });
+        const { store } = open({ transport: network.transport, localStore, confirmedSaveEveryMs: 0 });
         await network.settle();
 
         // Act

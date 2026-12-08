@@ -103,6 +103,12 @@ export interface SyncClientOptions {
     ephemeral?: readonly string[];
     /** The least wait between two sends of only ephemeral changes; 33 ms by default */
     ephemeralEveryMs?: number;
+    /**
+     * The least wait between two saves of the confirmed state to the local store; 1000 ms by default. The first change
+     * after a quiet spell is saved at once, the changes within the wait after it in one save at its end, and `stop`
+     * saves what still waits. The outbox and the local changes are saved at once
+     */
+    confirmedSaveEveryMs?: number;
 }
 
 export interface SyncClient {
@@ -170,17 +176,20 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * A copy of a state without the values at or below the paths `covered` is true for: what the local store keeps of a
- * confirmed state that holds ephemeral values
+ * confirmed state that holds ephemeral values; `dropped.any` is set when it left a value out
  */
-const withoutCovered = (value: JsonValue, path: string, covered: (path: string) => boolean): JsonValue => {
+const withoutCovered = (value: JsonValue, path: string, covered: (path: string) => boolean, dropped: { any: boolean }): JsonValue => {
     if (!isRecord(value)) {
         return copyJson(value);
     }
     const kept: Record<string, JsonValue> = {};
     for (const [key, inner] of Object.entries(value as Record<string, JsonValue>)) {
         const at = `${path}.${key}`;
-        if (!covered(at)) {
-            kept[key] = withoutCovered(inner, at, covered);
+        if (covered(at)) {
+            dropped.any = true;
+        }
+        else {
+            kept[key] = withoutCovered(inner, at, covered, dropped);
         }
     }
     return kept;
@@ -227,6 +236,9 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
     //the parts changed since the last write to the local store
     const dirty = { confirmed: false, outbox: false, local: false };
     let saveScheduled = false;
+    const confirmedSaveEveryMs = options.confirmedSaveEveryMs ?? 1000;
+    let lastConfirmedSave = Number.NEGATIVE_INFINITY;
+    let confirmedTimer: ReturnType<typeof setTimeout> | undefined;
     let saveFailed = false;
 
     let running = false;
@@ -283,31 +295,51 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
 
     /**
      * Writes the changed parts to the local store, confirmed before outbox: a stop between them leaves a confirmed
-     * change also in the outbox, where it is applied again (changes are idempotent) and acked again by its id
+     * change also in the outbox, where it is applied again (changes are idempotent) and acked again by its id.
+     *
+     * The confirmed state is the whole state, so it is saved at most once a `confirmedSaveEveryMs` (unless `flush`); one
+     * that waits keeps its older revision with it, and the hello after a restart asks the authority for what came since
      */
-    const save = () => {
+    const save = (flush = false) => {
         saveScheduled = false;
         if (!localStore) {
             return;
         }
+        const wait = lastConfirmedSave + confirmedSaveEveryMs - Date.now();
+        const holdConfirmed = dirty.confirmed && !flush && wait > 0;
+        if (holdConfirmed && confirmedTimer === undefined) {
+            confirmedTimer = setTimeout(() => {
+                confirmedTimer = undefined;
+                if (!revoked && dirty.confirmed) {
+                    save();
+                }
+            }, wait);
+        }
+        if (flush && confirmedTimer !== undefined) {
+            clearTimeout(confirmedTimer);
+            confirmedTimer = undefined;
+        }
         const parts: [keyof typeof dirty, () => JsonValue][] = [
             ["confirmed", () => {
-                const whole = confirmed.get("$") as JsonValue;
-                const kept = withoutCovered(whole, "$", isEphemeral);
+                const dropped = { any: false };
+                const kept = withoutCovered(confirmed.get("$") as JsonValue, "$", isEphemeral, dropped);
                 //a state saved without its ephemeral values is no state at the revision: the next hello asks for a snapshot, which has them
-                return { state: kept, revision: JSON.stringify(kept) === JSON.stringify(whole) ? revision : 0 };
+                return { state: kept, revision: dropped.any ? 0 : revision };
             }],
             ["outbox", () => outbox.filter((entry) => !isFleeting(entry)).map(({ change }) => copyJson(change))],
             ["local", () => copyJson<JsonValue>(locals as unknown as JsonValue)]
         ];
         let failed = false;
         for (const [part, value] of parts) {
-            if (!dirty[part]) {
+            if (!dirty[part] || (part === "confirmed" && holdConfirmed)) {
                 continue;
             }
             dirty[part] = false;
             try {
                 localStore.write(namespace, part, value());
+                if (part === "confirmed") {
+                    lastConfirmedSave = Date.now();
+                }
             }
             catch (error) {
                 failed = true;
@@ -718,6 +750,10 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         unsubscribe = undefined;
         closeConnection();
         saveScheduled = false;
+        if (confirmedTimer !== undefined) {
+            clearTimeout(confirmedTimer);
+            confirmedTimer = undefined;
+        }
         dirty.confirmed = false;
         dirty.outbox = false;
         outbox = [];
@@ -895,8 +931,8 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             unsubscribe?.();
             unsubscribe = undefined;
             closeConnection();
-            if (saveScheduled && !revoked) {
-                save();
+            if ((saveScheduled || confirmedTimer !== undefined) && !revoked) {
+                save(true);
             }
             setStatus(transport ? "offline" : "standalone");
         },

@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- **Fix: the confirmed state saves at most once a second.** Every change from the authority saved the whole confirmed
+  state to IndexedDB (a copy through the store proxy, two `JSON.stringify` calls and a put), which took about 80% of
+  the main thread of an app with a walking 3D model and held it at 125 ms a frame. `SyncClientOptions.confirmedSaveEveryMs`
+  (1000 by default) holds it: the first change after a quiet spell saves at once, later ones in one save at the end of
+  the wait, and `stop` saves what waits; the outbox and local changes still save at once
+  (docs/design/stateui-3d-fur-and-speed.md). Tests: `src/Client.local.test.ts` ("should save the confirmed state once
+  at once and once at the end of the wait for many changes from the authority", "should save a confirmed state that
+  waits on stop").
 - **Fix: a write token's scope is read once.** `heldPatterns` read the token's whole scope for each namespace, so
   taking a token over a seed of 2523 namespaces blocked for about three seconds; it now keeps each scope's reading.
   Covered by the write token tests.
