@@ -11,6 +11,12 @@ import { serialOf, type AppliedChange, type HistoryEntry, type NamespaceStorage,
 import { mayTouch, pathSteps, patternCovers, type PathPattern } from "@punyts/state";
 import { actorOf, checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
 import { decryptServerBranch, encryptServerBranch } from "./ServerCrypto.js";
+import { MAX_BYTE_VALUE, byteRefsIn, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
+
+/** The longest text a byte value can be: base64url of `MAX_BYTE_VALUE` bytes and a short prefix */
+const MAX_BYTE_TEXT = Math.ceil((MAX_BYTE_VALUE * 4) / 3) + 32;
+import type { ByteEntry, ReadMessage } from "../Messages.js";
+import type { ByteTier } from "./ByteTier.js";
 
 /** The error codes an authority sends besides those of parseMessage (which also refuses another protocol version) */
 export type AuthorityErrorCode = "wrong-namespace" | "no-hello";
@@ -95,6 +101,13 @@ export interface AuthorityOptions {
      * and not write its path waits as a request until the owner, or someone who may read and write the path, decides it
      */
     requests?: RequestOptions;
+    /**
+     * Where the namespace's byte values are kept (docs/design/statenet-media.md, "Every byte is state"): with it, a byte
+     * value written by anyone is committed, logged, kept in history and sent as its reference, the bytes go to `tier`
+     * under `owner` before the namespace is saved, and clients read them with `read`. Without it byte values stay in
+     * the state as they are written
+     */
+    bytes?: { readonly tier: ByteTier; readonly owner: string };
 }
 
 export interface RequestOptions {
@@ -298,6 +311,11 @@ export interface Authority {
     redo: (actor?: string) => number | undefined;
     /** Copies of the changes that can be undone, oldest first */
     history: () => HistoryEntry[];
+    /**
+     * The byte values at or below a path, or below `count` entries of the ordered map at it from `from`, with their
+     * bytes, as a client's `read` gets them; empty without `AuthorityOptions.bytes`. Throws when bytes are missing
+     */
+    readBytes: (path: string, window?: { from?: string; count: number }) => Promise<ByteEntry[]>;
     /** Closes every connection */
     close: () => void;
 }
@@ -390,6 +408,22 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
         else {
             serverBranch(state[SERVER_KEY], namespace);
+        }
+    }
+    const bytes = options.bytes;
+    if (bytes !== undefined) {
+        await bytes.tier.load(bytes.owner);
+        //byte values saved as text (a seed installed into storage) are taken as references as they load
+        const external = mapByteValues(state, "$", (at, inner) => {
+            //$.server stays in its encrypted branch
+            if (at === SERVER_PATH || at.startsWith(`${SERVER_PATH}.`)) {
+                return undefined;
+            }
+            const found = typeof inner === "string" ? bytesOfText(inner) : undefined;
+            return found === undefined ? undefined : (bytes.tier.hold(bytes.owner, found.bytes, found.prefix) as unknown as JsonValue | undefined);
+        });
+        if (external !== state) {
+            Object.assign(state, external);
         }
     }
     const store: Store<any> = createStore(state);
@@ -520,7 +554,11 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         const stored = storedNamespace();
         const saveStart = performance.now();
         try {
-            await storage.save(namespace, stored);
+            if (bytes !== undefined) {
+            //a saved reference always has its bytes
+            await bytes.tier.flush(bytes.owner);
+        }
+        await storage.save(namespace, stored);
             report(CATEGORY, "Saved %s at revision %s in %s ms", [namespace, stored.revision, elapsed(saveStart)]);
             unsaved -= taking;
             if (refusing && unsaved < maxUnsaved) {
@@ -874,9 +912,13 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             scheduleSave();
             return undefined;
         }
-        const change: Change = write.value === undefined
+        const external = externalValue(write.path, write.value === undefined ? undefined : copyJson(write.value), true);
+        if ("reason" in external) {
+            throw new Error(external.reason);
+        }
+        const change: Change = external.value === undefined
             ? { id: globalThis.crypto.randomUUID(), path: write.path, op: write.op, base: revision }
-            : { id: globalThis.crypto.randomUUID(), path: write.path, op: write.op, value: copyJson(write.value), base: revision };
+            : { id: globalThis.crypto.randomUUID(), path: write.path, op: write.op, value: external.value, base: revision };
         const at = commit(change, undefined, batch, write.actor).revision;
         if (isReported(CATEGORY)) {
             report(CATEGORY, "Server wrote %s %s in %s at revision %s", [change.op, change.path, namespace, at]);
@@ -928,6 +970,118 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
     };
 
+    /**
+     * A value with its byte values as references: the bytes held in the tier. A reference a client sends must name bytes
+     * the owner holds (`trusted` writers, the node's own, are not checked)
+     */
+    const externalValue = (path: string, value: JsonValue | undefined, trusted: boolean): { value: JsonValue | undefined } | { reason: string } => {
+        if (bytes === undefined || value === undefined) {
+            return { value };
+        }
+        let reason: string | undefined;
+        const mapped = mapByteValues(value, path, (at, inner) => {
+            if (at === SERVER_PATH || at.startsWith(`${SERVER_PATH}.`)) {
+                return undefined;
+            }
+            if (typeof inner === "string") {
+                const found = bytesOfText(inner);
+                if (found === undefined) {
+                    //text at a byte path too large to be a byte value is refused, not kept inline
+                    if (inner.length > MAX_BYTE_TEXT) {
+                        reason ??= `the value at ${at} is over ${MAX_BYTE_VALUE} bytes`;
+                    }
+                    return undefined;
+                }
+                const ref = bytes.tier.hold(bytes.owner, found.bytes, found.prefix);
+                if (ref === undefined) {
+                    reason ??= `the bytes at ${at} take ${namespace} past its owner's quota`;
+                    return undefined;
+                }
+                return ref as unknown as JsonValue;
+            }
+            if (!trusted && !bytes.tier.adopt(bytes.owner, hashOfRef(inner), inner.size)) {
+                reason ??= `${at} names bytes ${namespace} does not hold`;
+            }
+            return undefined;
+        });
+        return reason === undefined ? { value: mapped } : { reason };
+    };
+
+    /** A change with its byte values as references, or why it cannot be taken */
+    const externalChange = <T extends Change>(change: T, trusted: boolean): T | { reason: string } => {
+        if (bytes === undefined || change.value === undefined) {
+            return change;
+        }
+        const external = externalValue(change.path, change.value, trusted);
+        return "reason" in external ? external : { ...change, value: external.value as JsonValue };
+    };
+
+    /** The byte references a read covers: at or below a path, or below a window of the ordered map at it */
+    const refsOf = (path: string, from: string | undefined, count: number | undefined): { path: string; ref: ByteRef }[] => {
+        const value = store.get(path) as JsonValue | undefined;
+        if (count === undefined) {
+            return byteRefsIn(value, path);
+        }
+        const keys = windowKeys(value, from, count);
+        return keys.flatMap((key) => byteRefsIn((value as { [key: string]: JsonValue })[key], `${path}.${key}`));
+    };
+
+    /** Most bytes one `bytes` message carries: room for a 2 MiB value with the rest of the message */
+    const readBudget = Math.max(64 * 1024, limits.maxMessageSize - 512 * 1024);
+
+    /** The bytes of references, from the tier; throws when bytes are missing */
+    const bytesOf = async (refs: readonly { path: string; ref: ByteRef }[], each: (entry: ByteEntry) => void) => {
+        if (bytes === undefined) {
+            return;
+        }
+        for (const { path, ref } of refs) {
+            const found = await bytes.tier.read(bytes.owner, hashOfRef(ref));
+            if (found === undefined) {
+                throw new Error(`the bytes at ${path} are missing`);
+            }
+            each(ref.prefix === undefined ? { path, bytes: found } : { path, bytes: found, prefix: ref.prefix });
+        }
+    };
+
+    /** A client's read: the bytes in messages of at most `readBudget`, the last one done, and the next window read ahead */
+    const onRead = async (session: Session, message: ReadMessage) => {
+        const answer = (values: ByteEntry[], done: boolean, error?: string) =>
+            send(session, { type: "bytes", rid: message.rid, values, done, ...(error === undefined ? {} : { error }) });
+        const access = options.access === undefined ? undefined : checkAccess(session.access, { address: options.access.address, path: message.path, right: "read" }, options.access.context());
+        //a grant cut below the path, and $.server, read nothing
+        if ((access !== undefined && (!access.ok || access.cut !== undefined)) || message.path === SERVER_PATH || message.path.startsWith(`${SERVER_PATH}.`)) {
+            answer([], true, "access");
+            return;
+        }
+        const refs = refsOf(message.path, message.from, message.count);
+        let batch: ByteEntry[] = [];
+        let size = 0;
+        try {
+            await bytesOf(refs, (entry) => {
+                if (batch.length > 0 && size + entry.bytes.byteLength > readBudget) {
+                    answer(batch, false);
+                    batch = [];
+                    size = 0;
+                }
+                batch.push(entry);
+                size += entry.bytes.byteLength;
+            });
+        }
+        catch {
+            report(CATEGORY, "A read of %s in %s found bytes missing", [message.path, namespace]);
+            answer(batch, true, "missing");
+            return;
+        }
+        answer(batch, true);
+        if (bytes !== undefined && message.count !== undefined) {
+            //the hot tier reads ahead of each reader: the window after this one
+            const map = store.get(message.path) as { [key: string]: JsonValue } | undefined;
+            const keys = windowKeys(map, message.from, message.count * 2).slice(message.count);
+            const ahead = keys.flatMap((key) => byteRefsIn(map?.[key], `${message.path}.${key}`)).map(({ ref }) => hashOfRef(ref));
+            bytes.tier.readAhead(bytes.owner, ahead);
+        }
+    };
+
     const onChange = (session: Session, received: Change) => {
         const known = applied.get(received.id);
         if (known !== undefined) {
@@ -956,6 +1110,17 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             ack(session, { id: received.id, result: "rejected", reason: `${SERVER_PATH} is server-only`, code: "invalid" });
             return;
         }
+        const external = externalChange(received, false);
+        if ("reason" in external) {
+            rejected(session, received, "byte values");
+            ack(session, { id: received.id, result: "rejected", reason: external.reason, code: "invalid" });
+            return;
+        }
+        onExternalChange(session, external);
+    };
+
+    /** A client change whose byte values are references */
+    const onExternalChange = (session: Session, received: Change) => {
         if (!isEphemeral(received.path) && holdsTooMany()) {
             rejected(session, received, "too many unsaved changes");
             ack(session, { id: received.id, result: "rejected", reason: `${namespace} holds ${unsaved} changes that are not saved yet`, code: "unsaved" });
@@ -1179,6 +1344,13 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 }
                 return;
             }
+            case "read":
+                if (!session.welcomed) {
+                    refuse(session, "no-hello", "send hello first", false);
+                    return;
+                }
+                void onRead(session, message);
+                return;
             case "error":
                 report(CATEGORY, "A client of %s sent the error %s", [namespace, message.code]);
                 return;
@@ -1383,7 +1555,11 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                         return known;
                     }
                     const { id, path, op } = change;
-                    const at = commit(change.value === undefined ? { id, path, op, base: revision } : { id, path, op, value: change.value, base: revision }, undefined, batch, change.actor).revision;
+                    const value = externalValue(path, change.value, false);
+                    if ("reason" in value) {
+                        throw new Error(value.reason);
+                    }
+                    const at = commit(value.value === undefined ? { id, path, op, base: revision } : { id, path, op, value: value.value, base: revision }, undefined, batch, change.actor).revision;
                     rememberApplied(id, at);
                     return at;
                 })
@@ -1409,7 +1585,11 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                         continue;
                     }
                     const { id, path, op, base } = change;
-                    commit(change.value === undefined ? { id, path, op, base } : { id, path, op, value: change.value, base }, undefined, batch, change.actor);
+                    const value = externalValue(path, change.value, false);
+                    if ("reason" in value) {
+                        throw new Error(value.reason);
+                    }
+                    commit(value.value === undefined ? { id, path, op, base } : { id, path, op, value: value.value, base }, undefined, batch, change.actor);
                     rememberApplied(id, revision);
                 }
             });
@@ -1536,6 +1716,11 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         undo,
         redo,
         history: () => copyJson<HistoryEntry[]>(history),
+        readBytes: async (path, window) => {
+            const found: ByteEntry[] = [];
+            await bytesOf(refsOf(path, window?.from, window?.count), (entry) => found.push(entry));
+            return found;
+        },
         flush: async () => {
             if (saveScheduled) {
                 //the scheduled save was queued first, so it has joined the chain when this resolves

@@ -1,4 +1,5 @@
 export * from "./Change.js";
+export * from "./Bytes.js";
 export * from "./Messages.js";
 export * from "./Paths.js";
 export * from "./Validate.js";

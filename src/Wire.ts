@@ -16,6 +16,8 @@ import type { ParseResult, SyncLimits } from "./Validate.js";
  * - ack `[6, id, result, revision | null, reason | null, code | null, value?]`
  * - requested `[7, request]`, decided `[8, id, status, decidedAt, code | null, note | null]`
  * - approve `[9, id]`, reject `[10, id, note?]`, withdraw `[11, id]`, emit `[12, name, value?]`, undo `[13]`, redo `[14]`
+ * - read `[15, rid, path, from | null, count | null]`, bytes `[16, rid, [[path, bytes, prefix | null], …], done, error | null]`
+ *   with the bytes as a CBOR byte string
  * - a change `[id, path, op, base, value?]`; a revised one `[revision, id, path, op, base, actor?, value?]`, its op plus
  *   4 when ephemeral and plus 8 when it carries an actor; a request `[id, path, op, base, by, mine, at, until, status,
  *   decidedAt | null, code | null, note | null, value?]`. Ops, results, statuses and codes are their index in their closed list.
@@ -41,7 +43,9 @@ const CODE = {
     withdraw: 11,
     emit: 12,
     undo: 13,
-    redo: 14
+    redo: 14,
+    read: 15,
+    bytes: 16
 } as const;
 
 const ACK_RESULTS: readonly AckResult[] = ["applied", "adjusted", "rejected", "requested", "passed"];
@@ -244,6 +248,10 @@ export function createSyncWire(limits: Partial<SyncLimits> = {}): SyncWire {
             case "undo":
             case "redo":
                 return [CODE[message.type]];
+            case "read":
+                return [CODE.read, message.rid, pathOut(message.path), message.from ?? null, message.count ?? null];
+            case "bytes":
+                return [CODE.bytes, message.rid, message.values.map((entry) => [pathOut(entry.path), entry.bytes, entry.prefix ?? null]), message.done, message.error ?? null];
         }
     };
 
@@ -315,6 +323,18 @@ export function createSyncWire(limits: Partial<SyncLimits> = {}): SyncWire {
                 const type = code === CODE.undo ? "undo" : "redo";
                 arrayOf(fields, type, 0, 0);
                 return { type };
+            }
+            case CODE.read: {
+                const [rid, path, from, count] = arrayOf(fields, "read", 4, 4);
+                return { type: "read", rid, path: pathIn(path), ...(from !== null && { from }), ...(count !== null && { count }) };
+            }
+            case CODE.bytes: {
+                const [rid, values, done, error] = arrayOf(fields, "bytes", 4, 4);
+                const entries = arrayOf(values, "bytes' values", 0, bounds.maxChanges).map((entry) => {
+                    const [path, bytes, prefix] = arrayOf(entry, "a byte value", 3, 3);
+                    return { path: pathIn(path), bytes, ...(prefix !== null && { prefix }) };
+                });
+                return { type: "bytes", rid, values: entries, done, ...(error !== null && { error }) };
             }
             default:
                 return unreadable(typeof code === "number" ? `unknown message code ${code}` : "a message's code must be a number");

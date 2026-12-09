@@ -63,6 +63,8 @@ interface RevisedChange extends Change {
 | `approve`, `reject`, `withdraw` | client | `id`; `reject` takes an optional `note`. A decision the authority does not make is an `error`: `no-request`, `not-allowed` or `unsaved` |
 | `emit` | either | `name`, optional `value` |
 | `undo`, `redo` | client | none: undo the newest change of the namespace history, or write the newest undone one again (`AuthorityOptions.history`) |
+| `read` | client | `rid`, `path`, optional `from` and `count` (1 to `MAX_READ_COUNT`, 64): the byte values at or below `path`, or with `count` a window of the ordered map at `path` (see Byte values) |
+| `bytes` | authority | `rid`, `values` (`{ path, bytes, prefix? }`, `bytes` a `Uint8Array`), `done`, optional `error`: part of the answer to a `read`, the last one `done` |
 | `error` | either | `code`, `message` |
 
 A namespace is dot-separated segments of letters, digits, `_` and `-` (`apps.orders`).
@@ -94,7 +96,7 @@ CBOR bytes, sent as a WebSocket binary frame; `read(data)` takes either and retu
 the same checks. Text that is not a `hello` or an `error` is `invalid-message`, so is a binary hello.
 
 - A message is an array `[code, …fields]` in a fixed order, with no field names: welcome 2, changes 3, durable 4,
-  change 5, ack 6, requested 7, decided 8, approve 9, reject 10, withdraw 11, emit 12, undo 13, redo 14. Ops, ack results, request
+  change 5, ack 6, requested 7, decided 8, approve 9, reject 10, withdraw 11, emit 12, undo 13, redo 14, read 15, bytes 16. Ops, ack results, request
   statuses and rejection codes go as their index in their closed list; an ephemeral change's op is its index plus 4,
   and one that carries an actor its index plus 8, with the actor after `base` (`[revision, id, path, op, base,
   actor?, value?]`).
@@ -121,6 +123,36 @@ with `{ bytes: true }`. Encoding takes `omitUndefined` (leave out a map member t
 `CborError` whose `code` is `too-large`, `too-deep`, `malformed` or `unsupported` and whose message names a byte offset,
 never a value. Strings are UTF-8, so a lone surrogate becomes U+FFFD, as it does when JSON text goes out on a socket.
 `scripts/wire-size.ts` measures a session both ways.
+
+## Byte values
+
+Every byte an app uses is state at a path (docs/design/statenet-media.md in the workspace, "Every byte is state"). A
+string of more than `BYTE_VALUE_MIN` (1 KiB) at a byte path is a byte value, at most `MAX_BYTE_VALUE` (2 MiB): the path
+of an image block (`pixels.r<n>.c<n>`), a segment's bytes (`segments.s<n>.bytes`) or an `init` (`isBytePath`,
+`isSegmentPath`). A reader sees it as base64url text (a block's as `<prefix>:<base64url>`, the prefix its compression,
+`deflate` or `webp`). The change log, history, undo, instance layers, requests and sync carry it as a byte reference,
+`{ "@bytes": <sha-256 hex>, size, prefix? }` (`ByteRef`, `isByteRef`, `hashOfRef`, `byteRefsIn`, `mapByteValues`), so a
+video does not pass through the log and an undo of a painted block restores a hash. `encodeBase64Url`,
+`decodeBase64Url`, `bytesOfText` and `textOfBytes` convert between the text and the bytes.
+
+- **The authority.** With the option `bytes: { tier, owner }`, client changes, server writes and device batches turn
+  byte values into references as they arrive, the bytes held in `tier` under `owner`; inline text in stored state (a
+  seed) becomes references when the namespace loads; the owner's pending bytes are flushed to the store before each
+  save, so a saved reference always has its bytes. A change bringing a reference the owner's tier does not hold is
+  refused, unless another owner of the same tier holds it (`adopt`: a moved app, a copied part), whose bytes are copied
+  at the next flush. Without the option byte values stay in the state as they are written.
+- **Tiers** (`@punyts/state-sync/authority`). `ByteTier` is the hot tier: bytes in memory, the oldest read trimmed
+  first past `MAX_HOT_BYTES` (256 MiB), bytes not yet flushed never trimmed; `hold`, `read`, `readAhead`, `adopt`,
+  `forget` and `flush`, and a quota of `MAX_OWNER_BYTES` (1 GiB) per owner that `hold` refuses past. Under it a
+  `ByteStore` is the warm tier by owner and hash (`put`, `stat`, `open` with a range, `list`, `remove`, `cleanUp`,
+  optional `exclusive`): `createMemoryByteStore` here, `FileByteStore` in statenet, `PgByteStore` in statenet-pg.
+  `BYTES_GRACE_MS` (24 hours) is how long a collection keeps bytes no reference holds.
+- **Reading.** A client resolves the references in `init` and blocks itself, with `read` on their paths. Segments are
+  read in windows: `client.openWindow(path, from, count)` sends `read` for `count` entries (at most `MAX_READ_COUNT`,
+  64) of the ordered map at `path` from the key `from`, and resolves once their bytes show as text in the visible store;
+  entries appended below the path while the window is open (a live recording) are read as they arrive. Opening it
+  again moves it (a seek), and the values far from the new window show as references again. `closeWindow(path)` ends
+  it. The authority answers with `bytes` messages and reads the next window ahead into the hot tier (`windowKeys`).
 
 ## Capture
 

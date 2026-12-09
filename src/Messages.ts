@@ -177,6 +177,36 @@ export interface EmitMessage {
     value?: JsonValue;
 }
 
+/**
+ * A client reads byte values by path (docs/design/statenet-media.md, "Every byte is state"): the byte references at or
+ * below `path`, or, with `count`, those below `count` entries of the ordered map at `path` from the key `from` (from
+ * its first when absent): a window, such as `segments` from `s40`, 8 of them. Answered by one or more `bytes` with the
+ * same `rid`, the last of them `done`
+ */
+export interface ReadMessage {
+    type: "read";
+    rid: number;
+    path: string;
+    from?: string;
+    count?: number;
+}
+
+/** A byte value a read found: its path, its bytes and, for a block, its compression */
+export interface ByteEntry {
+    path: string;
+    bytes: Uint8Array;
+    prefix?: string;
+}
+
+/** Part of the answer to a read; `error` when it could not be read (no access, the bytes are gone) */
+export interface BytesMessage {
+    type: "bytes";
+    rid: number;
+    values: ByteEntry[];
+    done: boolean;
+    error?: string;
+}
+
 /** A refusal: the message was malformed, too large, or not allowed */
 export interface ErrorMessage {
     type: "error";
@@ -198,7 +228,9 @@ export type SyncMessage =
     | ApproveMessage
     | RejectMessage
     | WithdrawMessage
-    | HistoryMessage;
+    | HistoryMessage
+    | ReadMessage
+    | BytesMessage;
 
 export type SyncMessageType = SyncMessage["type"];
 

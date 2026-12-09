@@ -1,6 +1,9 @@
 import { CHANGE_OPS, type ChangeOp } from "./Change.js";
 import { PROTOCOL_VERSIONS, REJECTION_CODES, REQUEST_STATUSES, isRejectionCode, type ErrorMessage, type RequestStatus, type SyncErrorCode, type SyncMessage } from "./Messages.js";
-import { isChangePath } from "./Paths.js";
+import { isChangePath, isSyncPath } from "./Paths.js";
+
+/** The most entries of an ordered map one read asks for */
+export const MAX_READ_COUNT = 64;
 
 /** The bounds parseMessage holds a message to */
 export interface SyncLimits {
@@ -19,7 +22,7 @@ export interface SyncLimits {
 }
 
 export const DEFAULT_SYNC_LIMITS: Readonly<SyncLimits> = Object.freeze({
-    maxMessageSize: 1_000_000,
+    maxMessageSize: 4 * 1024 * 1024,
     maxChanges: 1000,
     maxDepth: 64,
     maxPathLength: 1024,
@@ -42,6 +45,12 @@ class Invalid extends Error { }
 
 const fail = (reason: string): never => {
     throw new Invalid(reason);
+};
+
+const checkRid = (rid: unknown) => {
+    if (typeof rid !== "number" || !Number.isSafeInteger(rid) || rid < 0) {
+        fail("rid must be a whole number");
+    }
 };
 
 const isPlainObject = (value: unknown): value is Shape => {
@@ -358,6 +367,48 @@ const checkMessage = (message: Shape, limits: SyncLimits) => {
             checkString(message.name, "name", limits.maxIdLength);
             if ("value" in message) {
                 checkJson(message.value, "value", limits.maxDepth);
+            }
+            return;
+        case "read":
+            checkKeys(message, "read", ["type", "rid", "path"], ["from", "count"]);
+            checkRid(message.rid);
+            if (typeof message.path !== "string" || message.path.length > limits.maxPathLength || !isSyncPath(message.path)) {
+                fail("path must be a sync path");
+            }
+            if ("from" in message) {
+                checkString(message.from, "from", limits.maxIdLength);
+            }
+            if ("count" in message && (typeof message.count !== "number" || !Number.isInteger(message.count) || message.count < 1 || message.count > MAX_READ_COUNT)) {
+                fail(`count must be a whole number from 1 to ${MAX_READ_COUNT}`);
+            }
+            return;
+        case "bytes":
+            checkKeys(message, "bytes", ["type", "rid", "values", "done"], ["error"]);
+            checkRid(message.rid);
+            if (!Array.isArray(message.values)) {
+                fail("values must be an array");
+            }
+            for (const entry of message.values as unknown[]) {
+                if (!isPlainObject(entry)) {
+                    fail("a value must be an object");
+                }
+                const shaped = entry as Shape;
+                checkKeys(shaped, "a value", ["path", "bytes"], ["prefix"]);
+                if (typeof shaped.path !== "string" || shaped.path.length > limits.maxPathLength || !isSyncPath(shaped.path)) {
+                    fail("a value's path must be a sync path");
+                }
+                if (!(shaped.bytes instanceof Uint8Array)) {
+                    fail("a value's bytes must be bytes");
+                }
+                if ("prefix" in shaped) {
+                    checkString(shaped.prefix, "prefix", 16);
+                }
+            }
+            if (typeof message.done !== "boolean") {
+                fail("done must be true or false");
+            }
+            if ("error" in message) {
+                checkString(message.error, "error", limits.maxReasonLength);
             }
             return;
         case "error":

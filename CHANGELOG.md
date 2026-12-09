@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- **Byte values: changes carry a hash, not the bytes.** A value over 1 KiB at an `init`, `segments.s<n>.bytes` or
+  `pixels.r<n>.c<n>` path is a byte value (`isBytePath`, `BYTE_VALUE_MIN`, at most `MAX_BYTE_VALUE`, 2 MiB). The
+  authority (option `bytes: { tier, owner }`) keeps its bytes in a `ByteTier` and records `{ "@bytes": hash, size }`
+  in state, the change log, history, undo, layers and sync; client changes, server writes and device batches are
+  externalized, inline text in stored state (a seed) is turned into references on load, and the tier is flushed
+  before each save. Breaking: a change with a byte value at such a path is stored as a reference.
+  Tests: `src/authority/Bytes.test.ts`.
+- **`ByteTier` and `ByteStore` (`./authority`).** The hot tier in memory while an owner is loaded, over a warm
+  `ByteStore` (put, stat, open a range, list, remove, `cleanUp`) by owner and hash; `hold`, `read`, `readAhead`,
+  `adopt` (bytes another loaded owner holds, copied at the next `flush`), `forget`, a quota of 1 GiB per owner
+  (`MAX_OWNER_BYTES`), `BYTES_GRACE_MS` (24 h). Tests: `src/authority/Bytes.test.ts`.
+- **Window reads and the `bytes` message.** `read` (code 15) asks for a window of an ordered map, a start key and a
+  count; the answer carries its entries and later appends arrive while the client stays subscribed. `bytes` (code 16)
+  asks for and carries the bytes of references. The client resolves `init` and block references itself and
+  segments through `openWindow` / `closeWindow`. Tests: `src/authority/Bytes.test.ts`, `src/Wire.test.ts`.
 - **Fix: a standalone client saves its changes at once.** The once-a-second hold on the confirmed state applied
   without an authority too, where the confirmed state is the user's own changes: a reload within the second lost them.
   A standalone client now saves it at once. Tests: `src/Client.local.test.ts` ("should save each local change at once"),

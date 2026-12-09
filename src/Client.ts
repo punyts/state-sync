@@ -3,11 +3,13 @@ import { compilePattern, createStore, patternCovers, type PathPattern, type Stor
 import { applyChange, copyJson } from "./Apply.js";
 import type { LocalChange, StoreBridge, SyncState } from "./Bridge.js";
 import type { Change, JsonValue } from "./Change.js";
+import { byteRefsIn, hashOfRef, isSegmentPath, mapByteValues, textOfBytes } from "./Bytes.js";
 import { randomId } from "./RandomId.js";
 import {
     PROTOCOL_VERSION,
     REVOKED_CODE,
     type AckMessage,
+    type BytesMessage,
     type ChangesMessage,
     type DecidedMessage,
     type RejectionCode,
@@ -141,6 +143,15 @@ export interface SyncClient {
     undo: () => boolean;
     /** Asks the authority to write the newest undone change again; false when not online */
     redo: () => boolean;
+    /**
+     * Opens a window on the ordered map at a path (docs/design/statenet-media.md, "Reading"): the byte values of `count`
+     * entries from `from` (from the first when absent) are read from the node and shown in the visible store, and so are
+     * those of entries added below the path later while the window is open (a live recording's appends). Opening it again
+     * moves it (a seek). Resolves when the window's bytes are in; rejects when they cannot be read or the client is offline
+     */
+    openWindow: (path: string, from: string | undefined, count: number) => Promise<void>;
+    /** Closes the window on a path: its byte values leave memory and show as references again */
+    closeWindow: (path: string) => void;
 }
 
 interface OutboxEntry {
@@ -232,6 +243,15 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
     let locals: LocalChange[] = [];
     //the requests the authority told this client of, by id
     let requests = new Map<string, SyncRequest>();
+    //the text of byte values read from the node, by hash; a reference in the confirmed state shows as its text
+    const resolved = new Map<string, string>();
+    //hashes asked for and not answered yet
+    const asked = new Set<string>();
+    //the reads waiting for their last `bytes`, by rid
+    const reads = new Map<number, { resolve: () => void; reject: (error: Error) => void }>();
+    let nextRid = 1;
+    //the open windows by map path: the byte values of entries added below one are read as they come
+    const windows = new Map<string, { from: string | undefined; count: number }>();
 
     //the parts changed since the last write to the local store
     const dirty = { confirmed: false, outbox: false, local: false };
@@ -410,7 +430,70 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         return copyJson(scratch.get("$"));
     };
 
-    const refresh = (path: string) => bridge.write(path, visibleValue(path));
+/** A value with the byte references it holds shown as the text read for them */
+    const reveal = <T extends JsonValue | undefined>(value: T, path: string): T =>
+        (resolved.size === 0 ? value : mapByteValues(value, path, (_at, inner) => (typeof inner === "string" ? undefined : resolved.get(hashOfRef(inner)))) as T);
+
+    const refresh = (path: string) => bridge.write(path, reveal(visibleValue(path), path));
+
+    const isWindowed = (path: string) => [...windows.keys()].some((open) => isAtOrBelow(path, open));
+
+    /** Sends a read and resolves when its last `bytes` arrives */
+    const read = (path: string, window?: { from: string | undefined; count: number }): Promise<void> => {
+        if (!welcomed) {
+            return Promise.reject(new Error(`${namespace} is not online`));
+        }
+        const rid = nextRid++;
+        return new Promise<void>((resolve, reject) => {
+            reads.set(rid, { resolve, reject });
+            send(window === undefined ? { type: "read", rid, path } : { type: "read", rid, path, count: window.count, ...(window.from === undefined ? {} : { from: window.from }) });
+        });
+    };
+
+    /**
+     * Reads the byte values a changed value holds that are not shown yet: a block, an `init`, and a segment inside an
+     * open window. Blocks are read a row at a time, so an image fills in row by row
+     */
+    const readMissing = (value: JsonValue | undefined, path: string, follow: boolean) => {
+        const paths = new Set<string>();
+        for (const found of byteRefsIn(value, path)) {
+            const hash = hashOfRef(found.ref);
+            if (resolved.has(hash) || asked.has(hash) || (isSegmentPath(found.path) && (!follow || !isWindowed(found.path)))) {
+                continue;
+            }
+            asked.add(hash);
+            const steps = found.path.split(".");
+            paths.add(found.ref.prefix !== undefined && steps.length > 2 ? steps.slice(0, -1).join(".") : found.path);
+        }
+        for (const at of paths) {
+            read(at).catch(() => undefined);
+        }
+    };
+
+    const onBytes = (message: BytesMessage) => {
+        for (const entry of message.values) {
+            const held = confirmed.get(entry.path) as JsonValue | undefined;
+            const ref = byteRefsIn(held, entry.path)[0];
+            //bytes of a value replaced while the read was under way are dropped
+            if (ref === undefined || ref.ref.size !== entry.bytes.byteLength) {
+                continue;
+            }
+            resolved.set(hashOfRef(ref.ref), textOfBytes(entry.bytes, entry.prefix));
+            asked.delete(hashOfRef(ref.ref));
+            refresh(entry.path);
+        }
+        if (message.done) {
+            const waiting = reads.get(message.rid);
+            reads.delete(message.rid);
+            if (message.error !== undefined) {
+                report(CATEGORY, "A read of %s failed: %s", [namespace, message.error]);
+                waiting?.reject(new Error(`the read failed: ${message.error}`));
+            }
+            else {
+                waiting?.resolve();
+            }
+        }
+    };
 
     const removeFromOutbox = (id: string): OutboxEntry | undefined => {
         const index = outbox.findIndex(({ change }) => change.id === id);
@@ -504,6 +587,12 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
 
     const dropped = () => {
         report(CATEGORY, "The connection to the authority of %s closed", [namespace]);
+        //reads end with the connection; what they asked for is asked again after the next welcome
+        for (const waiting of reads.values()) {
+            waiting.reject(new Error(`the connection to ${namespace} closed`));
+        }
+        reads.clear();
+        asked.clear();
         closeConnection();
         //a secret or ephemeral value goes to the authority only while online: what was not acked is not sent again
         outbox = outbox.filter((entry) => !isFleeting(entry));
@@ -541,8 +630,12 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         report(CATEGORY, "Welcomed to %s at revision %s with %s, %s changes waiting", [namespace, message.revision, caughtUp, outbox.length]);
         revision = message.revision;
         markDirty("confirmed");
-        bridge.load(visibleState());
         welcomed = true;
+        bridge.load(reveal(visibleState(), "$"));
+        readMissing(confirmed.get("$") as JsonValue, "$", false);
+        for (const [at, window] of windows) {
+            read(at, window).catch(() => undefined);
+        }
         if (message.requests !== undefined || requests.size > 0) {
             requests = new Map((message.requests ?? []).map((request) => [request.id, request]));
             requestsChanged();
@@ -585,6 +678,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             markDirty("confirmed");
             removeFromOutbox(change.id);
             refresh(change.path);
+            readMissing(change.value, change.path, true);
         }
         reportStatus();
     };
@@ -657,6 +751,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         else {
             applyChange(confirmed, { path, op: "set", value: message.value });
             refresh(path);
+            readMissing(message.value, path, true);
         }
         revision = ackRevision;
         markDirty("confirmed");
@@ -705,6 +800,9 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
                 if (welcomed) {
                     onDecided(message);
                 }
+                return;
+            case "bytes":
+                onBytes(message);
                 return;
             case "error":
                 if (message.code === REVOKED_CODE) {
@@ -906,7 +1004,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             const mounted = restored ?? options.initial;
             if (mounted) {
                 mount(mounted);
-                bridge.load(visibleState());
+                bridge.load(reveal(visibleState(), "$"));
             }
             report(CATEGORY, "Started %s from %s at revision %s with %s changes waiting", [namespace, restored ? "the local store" : mounted ? "the initial state" : "nothing", revision, outbox.length]);
             unsubscribe = bridge.subscribe(enqueue);
@@ -958,6 +1056,34 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
         withdraw: (id) => decide({ type: "withdraw", id }),
         undo: () => travel("undo"),
         redo: () => travel("redo"),
+        openWindow: (path, from, count) => {
+            windows.set(path, { from, count });
+            //a seek: the values of entries far from the new window leave memory
+            const map = confirmed.get(path) as { [key: string]: JsonValue } | undefined;
+            const keys = map === null || typeof map !== "object" ? [] : Object.keys(map);
+            const start = Math.max(0, from === undefined ? 0 : keys.indexOf(from));
+            keys.forEach((key, index) => {
+                if (index >= start - count && index < start + 2 * count) {
+                    return;
+                }
+                for (const found of byteRefsIn(map?.[key], `${path}.${key}`)) {
+                    if (resolved.delete(hashOfRef(found.ref))) {
+                        refresh(found.path);
+                    }
+                }
+            });
+            return read(path, { from, count });
+        },
+        closeWindow: (path) => {
+            if (!windows.delete(path)) {
+                return;
+            }
+            const held = confirmed.get(path) as JsonValue | undefined;
+            for (const found of byteRefsIn(held, path)) {
+                resolved.delete(hashOfRef(found.ref));
+            }
+            refresh(path);
+        },
         setPaths: (paths) => {
             if (paths.local !== undefined) {
                 localPatterns = patternsOf(paths.local);
