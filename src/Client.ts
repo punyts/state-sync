@@ -297,8 +297,10 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
      * Writes the changed parts to the local store, confirmed before outbox: a stop between them leaves a confirmed
      * change also in the outbox, where it is applied again (changes are idempotent) and acked again by its id.
      *
-     * The confirmed state is the whole state, so it is saved at most once a `confirmedSaveEveryMs` (unless `flush`); one
-     * that waits keeps its older revision with it, and the hello after a restart asks the authority for what came since
+     * The confirmed state is the whole state, so with an authority it is saved at most once a `confirmedSaveEveryMs`
+     * (unless `flush`); one that waits keeps its older revision with it, and the hello after a restart asks the authority
+     * for what came since. A standalone client saves it at once: there it holds the user's own changes, which no
+     * authority could give back
      */
     const save = (flush = false) => {
         saveScheduled = false;
@@ -306,7 +308,7 @@ export const createSyncClient = (options: SyncClientOptions): SyncClient => {
             return;
         }
         const wait = lastConfirmedSave + confirmedSaveEveryMs - Date.now();
-        const holdConfirmed = dirty.confirmed && !flush && wait > 0;
+        const holdConfirmed = dirty.confirmed && !flush && wait > 0 && transport !== undefined;
         if (holdConfirmed && confirmedTimer === undefined) {
             confirmedTimer = setTimeout(() => {
                 confirmedTimer = undefined;

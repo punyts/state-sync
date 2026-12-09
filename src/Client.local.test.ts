@@ -253,6 +253,21 @@ describe("createSyncClient with a local store", () => {
             expect(localStore.read(NAMESPACE, "outbox")).toBeUndefined();
         });
 
+        it("should save each local change at once, with no wait, since no authority could give it back", async () => {
+            // Arrange
+            const localStore = createMemoryLocalStore();
+            const { store } = open({ localStore, initial: { state: copyJson<any>(STATE), revision: 0, outbox: [] }, confirmedSaveEveryMs: 60_000 });
+            store.set("$.data.total", 21);
+            await tick();
+
+            // Act
+            store.set("$.data.total", 22);
+            await tick();
+
+            // Assert
+            expect(localStore.read(NAMESPACE, "confirmed")).toMatchObject({ state: { data: { total: 22 } } });
+        });
+
         it("should confirm an outbox a connected run left", async () => {
             const localStore = createMemoryLocalStore();
             localStore.write(NAMESPACE, "confirmed", { state: copyJson(STATE), revision: 4 });

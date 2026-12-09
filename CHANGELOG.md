@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Fix: a standalone client saves its changes at once.** The once-a-second hold on the confirmed state applied
+  without an authority too, where the confirmed state is the user's own changes: a reload within the second lost them.
+  A standalone client now saves it at once. Tests: `src/Client.local.test.ts` ("should save each local change at once"),
+  `src/LocalStore.browser.test.ts` ("should report a quota error and keep the state in memory").
 - **Fix: the confirmed state saves at most once a second.** Every change from the authority saved the whole confirmed
   state to IndexedDB (a copy through the store proxy, two `JSON.stringify` calls and a put), which took about 80% of
   the main thread of an app with a walking 3D model and held it at 125 ms a frame. `SyncClientOptions.confirmedSaveEveryMs`
