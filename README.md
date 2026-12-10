@@ -138,11 +138,11 @@ video does not pass through the log and an undo of a painted block restores a ha
 - **The authority.** With the option `bytes: { tier, owner }`, client changes, server writes and device batches turn
   byte values into references as they arrive, the bytes held in `tier` under `owner`; inline text in stored state (a
   seed) becomes references when the namespace loads; the owner's pending bytes are flushed to the store before each
-  save, so a saved reference always has its bytes. A change bringing a reference the owner's tier does not hold is
-  refused, unless another owner of the same tier holds it (`adopt`: a moved app, a copied part), whose bytes are copied
-  at the next flush. Without the option byte values stay in the state as they are written.
+  save, so a saved reference always has its bytes. A client may write a reference only to bytes its namespace already
+  refers to, at a path it may read and at the size held; a write that takes a record's segments past
+  `MAX_RECORD_BYTES` (100 MiB) is refused. Without the option byte values stay in the state as they are written.
 - **Tiers** (`@punyts/state-sync/authority`). `ByteTier` is the hot tier: bytes in memory, the oldest read trimmed
-  first past `MAX_HOT_BYTES` (256 MiB), bytes not yet flushed never trimmed; `hold`, `read`, `readAhead`, `adopt`,
+  first past `MAX_HOT_BYTES` (256 MiB), bytes not yet flushed never trimmed; `hold`, `read`, `readAhead`, `sizeOf`,
   `forget` and `flush`, and a quota of `MAX_OWNER_BYTES` (1 GiB) per owner that `hold` refuses past. Under it a
   `ByteStore` is the warm tier by owner and hash (`put`, `stat`, `open` with a range, `list`, `remove`, `cleanUp`,
   optional `exclusive`): `createMemoryByteStore` here, `FileByteStore` in statenet, `PgByteStore` in statenet-pg.

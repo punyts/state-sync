@@ -11,7 +11,7 @@ import { serialOf, type AppliedChange, type HistoryEntry, type NamespaceStorage,
 import { mayTouch, pathSteps, patternCovers, type PathPattern } from "@punyts/state";
 import { actorOf, checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
 import { decryptServerBranch, encryptServerBranch } from "./ServerCrypto.js";
-import { MAX_BYTE_VALUE, byteRefsIn, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
+import { MAX_BYTE_VALUE, MAX_RECORD_BYTES, byteRefsIn, recordOfSegment, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
 
 /** The longest text a byte value can be: base64url of `MAX_BYTE_VALUE` bytes and a short prefix */
 const MAX_BYTE_TEXT = Math.ceil((MAX_BYTE_VALUE * 4) / 3) + 32;
@@ -971,14 +971,77 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /**
-     * A value with its byte values as references: the bytes held in the tier. A reference a client sends must name bytes
-     * the owner holds (`trusted` writers, the node's own, are not checked)
+     * Where this namespace refers to each hash: its state, log, history, undone changes and pending requests, by the
+     * path that holds the reference (a logged change's own path). Built again once the revision moved
      */
-    const externalValue = (path: string, value: JsonValue | undefined, trusted: boolean): { value: JsonValue | undefined } | { reason: string } => {
+    let referenced: { revision: number; at: Map<string, Set<string>> } | undefined;
+    const referencesHere = (): Map<string, Set<string>> => {
+        if (referenced !== undefined && referenced.revision === revision) {
+            return referenced.at;
+        }
+        const at = new Map<string, Set<string>>();
+        const add = (found: { path: string; ref: ByteRef }[], where?: string) => {
+            for (const { path, ref } of found) {
+                const hash = hashOfRef(ref);
+                let paths = at.get(hash);
+                if (paths === undefined) {
+                    paths = new Set();
+                    at.set(hash, paths);
+                }
+                paths.add(where ?? path);
+            }
+        };
+        add(byteRefsIn(store.get("$") as JsonValue | undefined, "$"));
+        for (const logged of log) add(byteRefsIn(logged.value, logged.path), logged.path);
+        for (const entry of [...history, ...undone]) {
+            add(byteRefsIn(entry.change.value, entry.change.path), entry.change.path);
+            add(byteRefsIn(entry.before, entry.change.path), entry.change.path);
+        }
+        for (const request of requests.values()) add(byteRefsIn(request.change.value, request.change.path), request.change.path);
+        referenced = { revision, at };
+        return at;
+    };
+
+    /**
+     * Whether a client may write a reference to a hash: this namespace refers to it at a path the session may read (the
+     * reader saw it there; a grant cut or `$.server` hides it). A client never names bytes it has not been sent, and
+     * never another owner's
+     */
+    const mayRefer = (hash: string, size: number, session: Session | undefined): boolean => {
+        if (bytes === undefined || !bytes.tier.knows(bytes.owner, hash) || bytes.tier.sizeOf(bytes.owner, hash) !== size) {
+            return false;
+        }
+        const paths = referencesHere().get(hash);
+        if (paths === undefined) {
+            return false;
+        }
+        if (session === undefined || options.access === undefined) {
+            return true;
+        }
+        const context = options.access.context();
+        for (const path of paths) {
+            if (isAtOrBelow(path, SERVER_PATH)) {
+                continue;
+            }
+            const access = checkAccess(session.access, { address: options.access.address, path, right: "read" }, context);
+            if (access.ok && access.cut === undefined) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /**
+     * A value with its byte values as references: the bytes held in the tier. A reference a client sends must name bytes
+     * the namespace already refers to where the client may read them (`trusted` writers, the node's own, are not
+     * checked)
+     */
+    const externalValue = (path: string, value: JsonValue | undefined, trusted: boolean, session?: Session): { value: JsonValue | undefined } | { reason: string } => {
         if (bytes === undefined || value === undefined) {
             return { value };
         }
         let reason: string | undefined;
+        let held = false;
         const mapped = mapByteValues(value, path, (at, inner) => {
             if (at === SERVER_PATH || at.startsWith(`${SERVER_PATH}.`)) {
                 return undefined;
@@ -993,26 +1056,51 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                     return undefined;
                 }
                 const ref = bytes.tier.hold(bytes.owner, found.bytes, found.prefix);
+                held ||= ref !== undefined;
                 if (ref === undefined) {
                     reason ??= `the bytes at ${at} take ${namespace} past its owner's quota`;
                     return undefined;
                 }
                 return ref as unknown as JsonValue;
             }
-            if (!trusted && !bytes.tier.adopt(bytes.owner, hashOfRef(inner), inner.size)) {
+            if (!trusted && !mayRefer(hashOfRef(inner), inner.size, session)) {
                 reason ??= `${at} names bytes ${namespace} does not hold`;
             }
             return undefined;
         });
+        if (reason === undefined) {
+            reason = recordTooLarge(path, mapped);
+        }
+        if (reason !== undefined && held) {
+            //bytes held for a refused write leave memory now: stored, they wait for the collection like any unreferenced bytes
+            void bytes.tier.flush(bytes.owner).catch(() => undefined);
+        }
         return reason === undefined ? { value: mapped } : { reason };
     };
 
+    /**
+     * Why a write takes a record past `MAX_RECORD_BYTES`: the bytes of each record a segment of the value lands in, what
+     * stays of the record outside the path and what the value brings. Undefined when every record fits
+     */
+    const recordTooLarge = (path: string, value: JsonValue | undefined): string | undefined => {
+        const written = byteRefsIn(value, path);
+        const records = new Set(written.map((found) => recordOfSegment(found.path)).filter((record): record is string => record !== undefined));
+        for (const record of records) {
+            const kept = byteRefsIn(store.get(record) as JsonValue | undefined, record).filter((found) => !isAtOrBelow(found.path, path));
+            const total = [...kept, ...written.filter((found) => isAtOrBelow(found.path, record))].reduce((sum, found) => sum + found.ref.size, 0);
+            if (total > MAX_RECORD_BYTES) {
+                return `the record at ${record} is over ${MAX_RECORD_BYTES} bytes`;
+            }
+        }
+        return undefined;
+    };
+
     /** A change with its byte values as references, or why it cannot be taken */
-    const externalChange = <T extends Change>(change: T, trusted: boolean): T | { reason: string } => {
+    const externalChange = <T extends Change>(change: T, trusted: boolean, session?: Session): T | { reason: string } => {
         if (bytes === undefined || change.value === undefined) {
             return change;
         }
-        const external = externalValue(change.path, change.value, trusted);
+        const external = externalValue(change.path, change.value, trusted, session);
         return "reason" in external ? external : { ...change, value: external.value as JsonValue };
     };
 
@@ -1110,7 +1198,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             ack(session, { id: received.id, result: "rejected", reason: `${SERVER_PATH} is server-only`, code: "invalid" });
             return;
         }
-        const external = externalChange(received, false);
+        const external = externalChange(received, false, session);
         if ("reason" in external) {
             rejected(session, received, "byte values");
             ack(session, { id: received.id, result: "rejected", reason: external.reason, code: "invalid" });

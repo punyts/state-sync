@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- **A client refers only to bytes its namespace refers to.** Breaking: `ByteTier.adopt` is removed, and a client's
+  reference must name bytes the namespace's state, log, history or requests already refer to at a path its grants let
+  it read, at the size held; a person can no longer read another's bytes of the same owner by hash, nor bytes of
+  another owner. A write taking a record's segments past `MAX_RECORD_BYTES` (100 MiB) is refused, appends included,
+  and bytes held for a refused write are flushed at once. Tests: `src/authority/Bytes.test.ts`.
 - **Byte values: changes carry a hash, not the bytes.** A value over 1 KiB at an `init`, `segments.s<n>.bytes` or
   `pixels.r<n>.c<n>` path is a byte value (`isBytePath`, `BYTE_VALUE_MIN`, at most `MAX_BYTE_VALUE`, 2 MiB). The
   authority (option `bytes: { tier, owner }`) keeps its bytes in a `ByteTier` and records `{ "@bytes": hash, size }`
@@ -10,7 +15,7 @@
   Tests: `src/authority/Bytes.test.ts`.
 - **`ByteTier` and `ByteStore` (`./authority`).** The hot tier in memory while an owner is loaded, over a warm
   `ByteStore` (put, stat, open a range, list, remove, `cleanUp`) by owner and hash; `hold`, `read`, `readAhead`,
-  `adopt` (bytes another loaded owner holds, copied at the next `flush`), `forget`, a quota of 1 GiB per owner
+  `sizeOf`, `forget`, a quota of 1 GiB per owner
   (`MAX_OWNER_BYTES`), `BYTES_GRACE_MS` (24 h). Tests: `src/authority/Bytes.test.ts`.
 - **Window reads and the `bytes` message.** `read` (code 15) asks for a window of an ordered map, a start key and a
   count; the answer carries its entries and later appends arrive while the client stays subscribed. `bytes` (code 16)

@@ -170,36 +170,53 @@ describe("byte values", () => {
         expect(window).toEqual([{ path: "$.data.doc.segments.s1.bytes", bytes: bytesOf(1500, 9) }]);
     });
 
-    it("should keep bytes another owner's namespace carries in memory for a new owner", async () => {
+    it("should refuse a reference to bytes the owner holds that this namespace never referred to", async () => {
         // Arrange
-        const tier = new ByteTier(createMemoryByteStore());
-        const ref = tier.hold("1000000001", bytesOf(3000));
+        const { tier, authority } = await setup();
+        const other = await createAuthority({ namespace: "instance.other", storage: createMemoryNamespaceStorage(), createParents: true, bytes: { tier, owner: OWNER } });
+        authorities.push(other);
+        other.write({ path: "$.data.secret", op: "set", value: { init: text(3000) } });
+        const ref = other.get("$.data.secret.init") as unknown;
 
         // Act
-        const adopted = tier.adopt("1000000002", ref?.[BYTE_REF_KEY] as string);
+        const answer = authority.submit({ id: "c1", path: "$.data.clip", op: "set", value: { init: ref as never }, base: 0 }, { clientId: "x" });
 
         // Assert
-        expect(adopted).toBe(true);
-        expect(tier.knows("1000000002", ref?.[BYTE_REF_KEY] as string)).toBe(true);
+        expect(isByteRef(ref)).toBe(true);
+        expect(answer.result).toBe("rejected");
+        expect(authority.get("$.data.clip")).toBeUndefined();
     });
 
-    it("should copy bytes another owner stores when a reference to them is adopted, at the next flush", async () => {
+    it("should take a reference to bytes this namespace already refers to", async () => {
         // Arrange
-        const store = createMemoryByteStore();
-        const first = new ByteTier(store);
-        const ref = first.hold("1000000001", bytesOf(3000));
-        await first.flush("1000000001");
-        // a tier that has the first owner loaded, and none of its bytes in memory
-        const tier = new ByteTier(store);
-        await tier.load("1000000001");
+        const { authority } = await setup();
+        authority.write({ path: "$.data.clip", op: "set", value: { init: text(3000) } });
+        const ref = authority.get("$.data.clip.init") as unknown;
 
         // Act
-        const adopted = tier.adopt("1000000002", ref?.[BYTE_REF_KEY] as string);
-        await tier.flush("1000000002");
+        const answer = authority.submit({ id: "c1", path: "$.data.copy", op: "set", value: { init: ref as never }, base: authority.revision() }, { clientId: "x" });
 
         // Assert
-        expect(adopted).toBe(true);
-        expect((await store.list("1000000002")).map((stored) => stored.hash)).toEqual([ref?.[BYTE_REF_KEY]]);
+        expect(answer.result).toBe("applied");
+        expect(authority.get("$.data.copy.init")).toEqual(ref);
+    });
+
+    it("should refuse an append that takes a record past 100 MiB", async () => {
+        // Arrange
+        const { authority } = await setup();
+        authority.write({ path: "$.data.live", op: "set", value: { segments: { s0: { at: 0, bytes: text(2 * 1024 * 1024) } } } });
+        const ref = authority.get("$.data.live.segments.s0.bytes") as never;
+        const answers = [];
+
+        // Act
+        for (let index = 1; index <= 50; index++) {
+            answers.push(authority.submit({ id: `c${index}`, path: `$.data.live.segments.s${index}`, op: "set", value: { at: index, bytes: ref }, base: authority.revision() }, { clientId: "x" }).result);
+        }
+
+        // Assert
+        expect(answers.slice(0, 49).every((result) => result === "applied")).toBe(true);
+        expect(answers[49]).toBe("rejected");
+        expect(authority.get("$.data.live.segments.s50")).toBeUndefined();
     });
 
     it("should take byte values saved as text as references when a namespace loads", async () => {

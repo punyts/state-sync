@@ -14,6 +14,16 @@ export const BYTE_VALUE_MIN = 1024;
 /** The most bytes one byte value holds (a segment is at most 2 MiB) */
 export const MAX_BYTE_VALUE = 2 * 1024 * 1024;
 
+/** The most bytes one record's byte values hold together (100 MiB): an upload, or a live record appended to */
+export const MAX_RECORD_BYTES = 100 * 1024 * 1024;
+
+/** The record a segment's bytes belong to: the path above its `segments`, or undefined at another path */
+export const recordOfSegment = (path: string): string | undefined => {
+    const steps = path.split(".");
+    const n = steps.length;
+    return n >= 4 && steps[n - 1] === "bytes" && SEGMENT_STEP.test(steps[n - 2] as string) && steps[n - 3] === "segments" ? steps.slice(0, n - 3).join(".") : undefined;
+};
+
 /** The key of a byte reference that names its hash */
 export const BYTE_REF_KEY = "@bytes";
 

@@ -169,8 +169,6 @@ export class ByteTier {
     private readonly loaded = new Set<string>();
     private readonly loading = new Map<string, Promise<void>>();
     private readonly flushing = new Map<string, Promise<void>>();
-    /** By owner: hashes it refers to whose bytes another owner holds, by that owner, copied at the next flush */
-    private readonly borrowed = new Map<string, Map<string, string>>();
     private readonly maxHotBytes: number;
     private readonly maxOwnerBytes: number;
 
@@ -209,6 +207,11 @@ export class ByteTier {
         return total;
     }
 
+    /** The size of the bytes an owner holds under a hash, here or in the store */
+    sizeOf(owner: string, hash: string): number | undefined {
+        return this.known.get(owner)?.get(hash);
+    }
+
     /** Whether an owner holds bytes under a hash, here or in the store */
     knows(owner: string, hash: string): boolean {
         return this.known.get(owner)?.has(hash) === true;
@@ -236,38 +239,6 @@ export class ByteTier {
         return prefix === undefined ? { "@bytes": hash, size: bytes.byteLength } : { "@bytes": hash, size: bytes.byteLength, prefix };
     }
 
-    /**
-     * Whether an owner may refer to a hash: it holds the bytes, or another owner this tier has loaded holds them, which
-     * are then held for this owner too, copied at its next flush (a record carried from one owner's namespace to
-     * another's: an app moved into an org, a copied part). Refused past the owner's quota
-     */
-    adopt(owner: string, hash: string, size?: number): boolean {
-        const mineSize = this.known.get(owner)?.get(hash);
-        if (mineSize !== undefined) return size === undefined || size === mineSize;
-        for (const entry of this.hot.values()) {
-            if (entry.hash === hash) return (size === undefined || size === entry.bytes.byteLength) && this.hold(owner, entry.bytes) !== undefined;
-        }
-        for (const [other, hashes] of this.known) {
-            const held = hashes.get(hash);
-            if (other === owner || held === undefined || (size !== undefined && size !== held)) continue;
-            if (this.usage(owner) + held > this.maxOwnerBytes) return false;
-            let mine = this.known.get(owner);
-            if (mine === undefined) {
-                mine = new Map();
-                this.known.set(owner, mine);
-            }
-            mine.set(hash, held);
-            let lent = this.borrowed.get(owner);
-            if (lent === undefined) {
-                lent = new Map();
-                this.borrowed.set(owner, lent);
-            }
-            lent.set(hash, other);
-            return true;
-        }
-        return false;
-    }
-
     /** Stores every pending byte value of an owner; a failure leaves them pending and throws */
     flush(owner: string): Promise<void> {
         const running = this.flushing.get(owner) ?? Promise.resolve();
@@ -277,14 +248,6 @@ export class ByteTier {
                 const put = await this.store.put(owner, entry.bytes, entry.bytes.byteLength);
                 if (put.kind !== "stored") throw new Error(`The byte store refused a value of ${owner}: ${put.kind}`);
                 entry.pending = false;
-            }
-            const lent = this.borrowed.get(owner);
-            for (const [hash, from] of [...(lent ?? [])]) {
-                const bytes = await this.read(from, hash);
-                if (bytes === undefined) throw new Error(`Bytes ${owner} refers to are gone from ${from}`);
-                const put = await this.store.put(owner, bytes, bytes.byteLength);
-                if (put.kind !== "stored") throw new Error(`The byte store refused a value of ${owner}: ${put.kind}`);
-                lent?.delete(hash);
             }
             if (pending.length > 0) report(CATEGORY, "Stored %s byte values of %s", [pending.length, owner]);
             this.trim();
@@ -302,8 +265,6 @@ export class ByteTier {
             this.hot.set(keyOf(owner, hash), held);
             return held.bytes;
         }
-        const from = this.borrowed.get(owner)?.get(hash);
-        if (from !== undefined) return this.read(from, hash);
         const opened = await this.store.open(owner, hash);
         if (opened === undefined) return undefined;
         const bytes = await readAll(opened);
