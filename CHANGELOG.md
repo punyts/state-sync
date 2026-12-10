@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **The cold tier.** `TieredByteStore` is a `ByteStore` over a warm and a cold store: puts go warm, a read finds
+  bytes warm or cold and brings cold bytes back warm, and `settle(owner, idleMs)` moves bytes unread for 90 days
+  (`COLD_AFTER_MS`) to cold. `isTiered` tells a store has one. Covered by `src/authority/TieredByteStore.test.ts`.
+- **Fix: the bytes of a refused change are stored at once.** When server logic or a device holding the path refuses a
+  client change that brought bytes, the authority flushes the owner's held bytes then, not at the next save. Covered by
+  `src/authority/Bytes.test.ts` ("should store the bytes of a change server logic refuses at once…").
 - **A media record is the unit of address.** Breaking. `grantPattern` refuses a pattern with a step `init`,
   `segments` or `pixels` (a grant ends at or above a record's root); a byte reference is read, and a client's
   reference checked, with read access at its record's root. A client change inside a record is rejected unless it

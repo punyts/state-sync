@@ -6,3 +6,4 @@ export * from "./Relay.js";
 export * from "./Grants.js";
 export * from "./Ownership.js";
 export * from "./ByteTier.js";
+export * from "./TieredByteStore.js";

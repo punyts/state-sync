@@ -964,7 +964,10 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Reports a rejected client change by its path and the kind of refusal; a reason may come from server logic, so it is left out */
+    /** Client changes rejected so far: a change whose bytes were held and then refused lets them go */
+    let refusals = 0;
     const rejected = (session: Session, received: Change, by: string) => {
+        refusals++;
         if (isReported(CATEGORY)) {
             report(CATEGORY, "Rejected the change of client %s at %s in %s: %s", [session.clientId, received.path, namespace, by]);
         }
@@ -1080,6 +1083,16 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             void bytes.tier.flush(bytes.owner).catch(() => undefined);
         }
         return reason === undefined ? { value: mapped } : { reason };
+    };
+
+    /**
+     * Lets the bytes a refused change held leave memory now: stored, they wait for the collection like any unreferenced
+     * bytes, instead of staying in the hot tier until the next save
+     */
+    const releaseRefused = (change: Change): void => {
+        if (bytes !== undefined && byteRefsIn(change.value as JsonValue | undefined, change.path).length > 0) {
+            void bytes.tier.flush(bytes.owner).catch(() => undefined);
+        }
     };
 
     /**
@@ -1215,7 +1228,11 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             ack(session, { id: received.id, result: "rejected", reason: external.reason, code: "invalid" });
             return;
         }
+        const before = refusals;
         onExternalChange(session, external);
+        if (refusals > before) {
+            releaseRefused(external);
+        }
     };
 
     /** A client change whose byte values are references */
@@ -1265,6 +1282,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         if (holder !== undefined) {
             //the device that holds the token orders it; the answer comes when it did
             if (session.waits !== true && session.answer !== undefined) {
+                rejected(session, received, "held by a device");
                 ack(session, { id: received.id, result: "rejected", reason: `${namespace} is held by a device`, code: "unavailable" });
                 return;
             }
@@ -1278,6 +1296,9 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             const from = { clientId: session.clientId, ...(session.access === undefined ? {} : { access: session.access }) };
             const settle = (answer: Omit<AckMessage, "type">) => {
                 diverted--;
+                if (answer.result === "rejected") {
+                    releaseRefused(gated.change);
+                }
                 if (refusing && unsaved + diverted < maxUnsaved) {
                     refusing = false;
                 }

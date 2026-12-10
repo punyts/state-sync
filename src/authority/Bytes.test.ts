@@ -251,6 +251,22 @@ describe("byte values", () => {
         expect([append.result, size.result]).toEqual(["applied", "applied"]);
     });
 
+    it("should store the bytes of a change server logic refuses at once, not at the next save", async () => {
+        // Arrange
+        const { authority, store } = await setup();
+        authority.onChange("$.data.locked", () => ({ result: "reject", reason: "locked" }));
+        const before = (await store.list(OWNER)).length;
+
+        // Act
+        const answer = authority.submit({ id: "c1", path: "$.data.locked", op: "set", value: { segments: { s0: { at: 0, bytes: text(3000, 7) } } }, base: authority.revision() }, { clientId: "x" });
+        await settle();
+        const after = (await store.list(OWNER)).length;
+
+        // Assert
+        expect(answer.result).toBe("rejected");
+        expect(after).toBe(before + 1);
+    });
+
     it("should take byte values saved as text as references when a namespace loads", async () => {
         // Arrange
         const storage = createMemoryNamespaceStorage();
