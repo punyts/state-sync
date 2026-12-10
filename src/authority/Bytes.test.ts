@@ -204,7 +204,7 @@ describe("byte values", () => {
     it("should refuse an append that takes a record past 100 MiB", async () => {
         // Arrange
         const { authority } = await setup();
-        authority.write({ path: "$.data.live", op: "set", value: { segments: { s0: { at: 0, bytes: text(2 * 1024 * 1024) } } } });
+        authority.write({ path: "$.data.live", op: "set", value: { type: "video/webm", live: true, segments: { s0: { at: 0, bytes: text(2 * 1024 * 1024) } } } });
         const ref = authority.get("$.data.live.segments.s0.bytes") as never;
         const answers = [];
 
@@ -217,6 +217,38 @@ describe("byte values", () => {
         expect(answers.slice(0, 49).every((result) => result === "applied")).toBe(true);
         expect(answers[49]).toBe("rejected");
         expect(authority.get("$.data.live.segments.s50")).toBeUndefined();
+    });
+
+    it("should let a client set metadata and repaint blocks inside a record, and refuse other writes inside it", async () => {
+        // Arrange
+        const { authority } = await setup();
+        authority.write({ path: "$.data.video1", op: "set", value: { type: "video/mp4", codec: "avc1", size: 3000, name: "Intro", segments: { s0: { at: 0, bytes: text(3000) } } } });
+        authority.write({ path: "$.data.cover", op: "set", value: { width: 256, height: 256, block: 256, pixel: "rgba", pixels: { r0: { c0: "deflate:abc" } } } });
+        const submit = (id: string, path: string, value: unknown) => authority.submit({ id, path, op: "set", value: value as never, base: authority.revision() }, { clientId: "x" }).result;
+
+        // Act
+        const name = submit("c1", "$.data.video1.name", "Intro v2");
+        const block = submit("c2", "$.data.cover.pixels.r0.c0", "deflate:abd");
+        const codec = submit("c3", "$.data.video1.codec", "vp9");
+        const append = submit("c4", "$.data.video1.segments.s1", { at: 4, bytes: "short" });
+        const nested = submit("c5", "$.data.video1.poster", { pixels: { r0: { c0: "deflate:x" } } });
+        const whole = submit("c6", "$.data.video1", { type: "video/mp4", codec: "vp9", size: 4, segments: { s0: { at: 0, bytes: "abcd" } } });
+
+        // Assert
+        expect([name, block, codec, append, nested, whole]).toEqual(["applied", "applied", "rejected", "rejected", "rejected", "applied"]);
+    });
+
+    it("should let a client append to a live record", async () => {
+        // Arrange
+        const { authority } = await setup();
+        authority.write({ path: "$.data.cam", op: "set", value: { type: "video/webm", codec: "", size: 0, live: true, segments: {} } });
+
+        // Act
+        const append = authority.submit({ id: "c1", path: "$.data.cam.segments.s0", op: "set", value: { at: 0, bytes: text(2000) }, base: authority.revision() }, { clientId: "x" });
+        const size = authority.submit({ id: "c2", path: "$.data.cam.size", op: "set", value: 2000, base: authority.revision() }, { clientId: "x" });
+
+        // Assert
+        expect([append.result, size.result]).toEqual(["applied", "applied"]);
     });
 
     it("should take byte values saved as text as references when a namespace loads", async () => {

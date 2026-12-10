@@ -1,6 +1,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { compilePattern, pathSteps, patternContains, patternCovers, stepAdmits, type PathPattern } from "@punyts/state";
+import { RECORD_INNER_STEPS } from "../Bytes.js";
 
 /** What a grant lets its subject do under its pattern: read, write, or ask for a write that waits for a decision (request) */
 export type GrantRight = "read" | "write" | "request";
@@ -89,8 +90,12 @@ export const addressPath = (address: string, path: string): { readonly owner: st
     return { owner, path: steps.length === 0 ? "$" : `$.${steps.join(".")}` };
 };
 
-/** A grant's pattern read: `$` is the whole tree; undefined when it is not a pattern */
-export const grantPattern = (source: string): PathPattern | undefined => (source === "$" ? { source, steps: [] } : compilePattern(source));
+/**
+ * A grant's pattern read: `$` is the whole tree; undefined when it is not a pattern, or when it ends inside a record
+ * (a step `init`, `segments` or `pixels`): a record is granted whole (docs/design/statenet-media.md)
+ */
+export const grantPattern = (source: string): PathPattern | undefined =>
+    source === "$" ? { source, steps: [] } : source.split(".").some((step) => RECORD_INNER_STEPS.includes(step)) ? undefined : compilePattern(source);
 
 /**
  * How far a pattern reaches at a path: `covers` when the path is at or below one of its matches, `below` when the path

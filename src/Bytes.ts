@@ -42,11 +42,11 @@ const BLOCK_STEP = /^r(0|[1-9][0-9]*)$/;
 const COLUMN_STEP = /^c(0|[1-9][0-9]*)$/;
 const SEGMENT_STEP = /^s(0|[1-9][0-9]*)$/;
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Whether a value is a byte reference: its hash, a whole size and at most a prefix, nothing else */
 export const isByteRef = (value: unknown): value is ByteRef => {
-    if (!isRecord(value)) return false;
+    if (!isPlainObject(value)) return false;
     const keys = Object.keys(value);
     if (keys.some((key) => key !== BYTE_REF_KEY && key !== "size" && key !== "prefix")) return false;
     const size = value.size;
@@ -66,6 +66,66 @@ export const isBytePath = (path: string): boolean => {
     const n = steps.length;
     if (n >= 3 && last === "bytes" && SEGMENT_STEP.test(steps[n - 2] as string) && steps[n - 3] === "segments") return true;
     return n >= 3 && COLUMN_STEP.test(last as string) && BLOCK_STEP.test(steps[n - 2] as string) && steps[n - 3] === "pixels";
+};
+
+/**
+ * The keys a record keeps for itself (docs/design/statenet-media.md, "A record is the unit of media"); any other key of
+ * a record is metadata (a name, alt text, tags)
+ */
+export const RECORD_KEYS: readonly string[] = ["type", "codec", "size", "duration", "width", "height", "live", "init", "segments", "block", "pixel", "pixels"];
+
+/** The steps a grant may never end at or pass: they are inside a record */
+export const RECORD_INNER_STEPS: readonly string[] = ["init", "segments", "pixels"];
+
+/** Whether a value is a record: an object holding `segments` or `pixels` (objects) or an `init` */
+export const isRecordRoot = (value: unknown): boolean =>
+    isPlainObject(value) && (isPlainObject(value.segments) || isPlainObject(value.pixels) || (value.init !== undefined && value.init !== null));
+
+/** The record root strictly above a path, by the values `get` answers; the shallowest, since records do not nest */
+export const recordRootAbove = (path: string, get: (path: string) => unknown): string | undefined => {
+    const steps = path.split(".");
+    for (let end = 1; end < steps.length; end++) {
+        const at = steps.slice(0, end).join(".");
+        if (isRecordRoot(get(at))) return at;
+    }
+    return undefined;
+};
+
+/** The record a byte path belongs to: the path above its `segments`, `pixels` or `init`; undefined at another path */
+export const recordOfBytePath = (path: string): string | undefined => {
+    if (!isBytePath(path)) return undefined;
+    const steps = path.split(".");
+    const last = steps[steps.length - 1];
+    return steps.slice(0, last === "init" ? -1 : -3).join(".");
+};
+
+/** Why a value holds a record inside a record (records do not nest), or undefined */
+export const nestedRecordProblem = (value: unknown, path: string, inside = false): string | undefined => {
+    if (!isPlainObject(value) && !Array.isArray(value)) return undefined;
+    const root = isPlainObject(value) && isRecordRoot(value);
+    if (root && inside) return `${path} is a record inside a record`;
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        // a record's own keys hold its bytes; its metadata may not hold another record
+        if (root && RECORD_KEYS.includes(key)) continue;
+        const problem = nestedRecordProblem(child, `${path}.${key}`, inside || root);
+        if (problem !== undefined) return problem;
+    }
+    return undefined;
+};
+
+/**
+ * Why a client may not make a change inside a record, or undefined when it may. Inside a record a client may set or
+ * delete a metadata key, repaint a block under `pixels`, and, while the record is `live`, write its own keys and
+ * append segments; anything else replaces the whole record. A record written whole may not hold another
+ */
+export const recordWriteProblem = (path: string, value: unknown, get: (path: string) => unknown): string | undefined => {
+    const root = recordRootAbove(path, get);
+    if (root === undefined) return nestedRecordProblem(value, path);
+    const first = path.slice(root.length + 1).split(".")[0] as string;
+    if (!RECORD_KEYS.includes(first)) return nestedRecordProblem(value, path, true);
+    if (first === "pixels" && path !== `${root}.pixels`) return undefined;
+    if ((get(root) as Record<string, unknown>).live === true) return undefined;
+    return `${path} is inside the record at ${root}: write the whole record`;
 };
 
 /** Whether a path is a segment's bytes, which a reader reads in windows rather than as soon as it holds the record */
@@ -154,7 +214,7 @@ export const mapByteValues = (value: JsonValue | undefined, path: string, visit:
             });
             return changed ? items : node;
         }
-        if (isRecord(node)) {
+        if (isPlainObject(node)) {
             let copy: { [key: string]: JsonValue } | undefined;
             for (const [key, inner] of Object.entries(node)) {
                 const next = walk(inner as JsonValue, `${at}.${key}`);
@@ -187,7 +247,7 @@ export const addByteHashes = (value: unknown, into: Map<string, number>): Map<st
             for (const item of node) visit(item);
             return;
         }
-        if (!isRecord(node)) return;
+        if (!isPlainObject(node)) return;
         if (isByteRef(node)) {
             into.set(hashOfRef(node), node.size);
             return;
@@ -200,7 +260,7 @@ export const addByteHashes = (value: unknown, into: Map<string, number>): Map<st
 
 /** The keys of an ordered map in a window: `count` keys from `from` (from the first when absent) */
 export const windowKeys = (map: unknown, from: string | undefined, count: number): string[] => {
-    if (!isRecord(map)) return [];
+    if (!isPlainObject(map)) return [];
     const keys = Object.keys(map);
     const start = from === undefined ? 0 : keys.indexOf(from);
     return start < 0 ? [] : keys.slice(start, start + Math.max(0, count));

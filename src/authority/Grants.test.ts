@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { SyncMessage } from "../Messages.js";
 import { createAuthority } from "./Authority.js";
 import { compilePattern, type PathPattern } from "@punyts/state";
-import { addressPath, generateGrantKey, patternReach, readGrant, RevocationList, signGrant, verifyGrant } from "./Grants.js";
+import { addressPath, generateGrantKey, grantPattern, patternReach, readGrant, RevocationList, signGrant, verifyGrant } from "./Grants.js";
 import type { GrantClaims, GrantKey } from "./Grants.js";
 import { createMemoryNamespaceStorage } from "./NamespaceStorage.js";
 import { createAuthorityUpstream, createRelay } from "./Relay.js";
@@ -207,5 +207,20 @@ describe("grants at the relay and the owner node", () => {
             { type: "ack", id: "c2", result: "rejected", reason: "the grant does not let bob write $.data.other of alice/apps/notes", code: "access" },
             { type: "ack", id: "c3", result: "rejected", reason: "revoked", code: "access" }
         ]);
+    });
+});
+
+describe("grants of records", () => {
+    it("should refuse a grant pattern that ends inside a record and take one at its root", () => {
+        // Arrange
+        const inside = ["$.data.courses.week1.video1.segments", "$.data.courses.week1.video1.segments.s3", "$.data.photo.pixels.r0", "$.data.clip.init"];
+
+        // Act
+        const refused = inside.map((pattern) => grantPattern(pattern));
+        const root = grantPattern("$.data.courses.week1.video1");
+
+        // Assert
+        expect(refused).toEqual([undefined, undefined, undefined, undefined]);
+        expect(root).toBeDefined();
     });
 });

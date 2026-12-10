@@ -11,7 +11,7 @@ import { serialOf, type AppliedChange, type HistoryEntry, type NamespaceStorage,
 import { mayTouch, pathSteps, patternCovers, type PathPattern } from "@punyts/state";
 import { actorOf, checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
 import { decryptServerBranch, encryptServerBranch } from "./ServerCrypto.js";
-import { MAX_BYTE_VALUE, MAX_RECORD_BYTES, byteRefsIn, recordOfSegment, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
+import { MAX_BYTE_VALUE, MAX_RECORD_BYTES, byteRefsIn, recordOfBytePath, recordOfSegment, recordRootAbove, recordWriteProblem, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
 
 /** The longest text a byte value can be: base64url of `MAX_BYTE_VALUE` bytes and a short prefix */
 const MAX_BYTE_TEXT = Math.ceil((MAX_BYTE_VALUE * 4) / 3) + 32;
@@ -1002,6 +1002,9 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         return at;
     };
 
+    /** The record a path is in, or the path itself: what a read of it is granted at */
+    const recordAt = (path: string): string => recordOfBytePath(path) ?? recordRootAbove(path, (at) => store.get(at)) ?? path;
+
     /**
      * Whether a client may write a reference to a hash: this namespace refers to it at a path the session may read (the
      * reader saw it there; a grant cut or `$.server` hides it). A client never names bytes it has not been sent, and
@@ -1023,7 +1026,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             if (isAtOrBelow(path, SERVER_PATH)) {
                 continue;
             }
-            const access = checkAccess(session.access, { address: options.access.address, path, right: "read" }, context);
+            //a record is granted whole: the reference is read at its record's root
+            const access = checkAccess(session.access, { address: options.access.address, path: recordAt(path), right: "read" }, context);
             if (access.ok && access.cut === undefined) {
                 return true;
             }
@@ -1135,7 +1139,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     const onRead = async (session: Session, message: ReadMessage) => {
         const answer = (values: ByteEntry[], done: boolean, error?: string) =>
             send(session, { type: "bytes", rid: message.rid, values, done, ...(error === undefined ? {} : { error }) });
-        const access = options.access === undefined ? undefined : checkAccess(session.access, { address: options.access.address, path: message.path, right: "read" }, options.access.context());
+        const access = options.access === undefined ? undefined : checkAccess(session.access, { address: options.access.address, path: recordRootAbove(message.path, (at) => store.get(at)) ?? message.path, right: "read" }, options.access.context());
         //a grant cut below the path, and $.server, read nothing
         if ((access !== undefined && (!access.ok || access.cut !== undefined)) || message.path === SERVER_PATH || message.path.startsWith(`${SERVER_PATH}.`)) {
             answer([], true, "access");
@@ -1196,6 +1200,13 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         if (isAtOrBelow(received.path, SERVER_PATH)) {
             rejected(session, received, "server-only");
             ack(session, { id: received.id, result: "rejected", reason: `${SERVER_PATH} is server-only`, code: "invalid" });
+            return;
+        }
+        //inside a record a client sets metadata, repaints blocks and appends to a live record; anything else replaces it
+        const recordProblem = bytes === undefined ? undefined : recordWriteProblem(received.path, received.value, (at) => store.get(at));
+        if (recordProblem !== undefined) {
+            rejected(session, received, "record");
+            ack(session, { id: received.id, result: "rejected", reason: recordProblem, code: "invalid" });
             return;
         }
         const external = externalChange(received, false, session);

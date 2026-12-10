@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- **A media record is the unit of address.** Breaking. `grantPattern` refuses a pattern with a step `init`,
+  `segments` or `pixels` (a grant ends at or above a record's root); a byte reference is read, and a client's
+  reference checked, with read access at its record's root. A client change inside a record is rejected unless it
+  sets or deletes a metadata key, repaints a block under `pixels`, or writes to a `live` record; a record inside
+  another record is refused. New in `Bytes`: `RECORD_KEYS`, `RECORD_INNER_STEPS`, `isRecordRoot`,
+  `recordRootAbove`, `recordOfBytePath`, `nestedRecordProblem`, `recordWriteProblem`. Covered by
+  `src/authority/Bytes.test.ts` and `src/authority/Grants.test.ts` ("grants of records").
 - **A client refers only to bytes its namespace refers to.** Breaking: `ByteTier.adopt` is removed, and a client's
   reference must name bytes the namespace's state, log, history or requests already refer to at a path its grants let
   it read, at the size held; a person can no longer read another's bytes of the same owner by hash, nor bytes of
