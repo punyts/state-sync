@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- **Licensed under Apache-2.0 instead of MIT.** Apache-2.0 is as permissive as MIT and adds a patent grant. Releases
+  before this one remain under MIT.
 - **The cold tier.** `TieredByteStore` is a `ByteStore` over a warm and a cold store: puts go warm, a read finds
   bytes warm or cold and brings cold bytes back warm, and `settle(owner, idleMs)` moves bytes unread for 90 days
   (`COLD_AFTER_MS`) to cold. `isTiered` tells a store has one. Covered by `src/authority/TieredByteStore.test.ts`.
