@@ -96,7 +96,7 @@ describe("actor", () => {
     it("should name the requester, not the approver, as the actor of an approved request", async () => {
         // Arrange
         const { authority, grantOf, join } = await setup();
-        const bob = join({ subject: "bob", grant: grantOf(["read", "request"]) });
+        const bob = join({ subject: "bob", grants: [grantOf(["read", "request"])] });
         const alice = join({ subject: "alice", agent: "agent-3" });
         bob.session.receive(change("r1", "$.data.notes.n1", "Please"));
 

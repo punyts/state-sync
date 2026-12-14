@@ -47,7 +47,7 @@ const setup = async (options: Partial<AuthorityOptions> = {}, storage: Namespace
     });
     const join = (subject: string, grant?: string) => {
         const received: SyncMessage[] = [];
-        const session = connectJson(authority, (message) => received.push(message), () => undefined, grant === undefined ? { subject } : { subject, grant });
+        const session = connectJson(authority, (message) => received.push(message), () => undefined, grant === undefined ? { subject } : { subject, grants: [grant] });
         session.receive(hello(`client-${subject}`));
         const of = <T extends SyncMessage["type"]>(type: T) => received.filter((message): message is Extract<SyncMessage, { type: T }> => message.type === type);
         return { received, session, of };
@@ -62,7 +62,7 @@ describe("requests", () => {
         const bob = join("bob", grantOf(alice.privateKey, ["read", "request"]));
         bob.session.receive(change("r1", "$.data.notes.n1", "Hello"));
         const received: SyncMessage[] = [];
-        const tunnel = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grant: grantOf(alice.privateKey, ["read", "request"]) });
+        const tunnel = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grants: [grantOf(alice.privateKey, ["read", "request"])] });
 
         // Act
         tunnel.receive(JSON.stringify({ type: "hello", namespace: NAMESPACE, revision: 0, clientId: "relay-1", protocol: 4, requests: true }));
@@ -266,7 +266,7 @@ describe("requests", () => {
         const second = await createAuthority({ namespace: NAMESPACE, storage, initial: {}, access: { address: ADDRESS, context: () => ({ keyOf: (kid) => (kid === "alice-1" ? { ownerId: "alice", publicKey: first.alice.publicKey } : undefined), now: START }) }, requests: { now: () => START } });
         const welcomes = ["bob", "alice"].map((subject) => {
             const received: SyncMessage[] = [];
-            const session = connectJson(second, (message) => received.push(message), () => undefined, subject === "bob" ? { subject, grant } : { subject });
+            const session = connectJson(second, (message) => received.push(message), () => undefined, subject === "bob" ? { subject, grants: [grant] } : { subject });
             session.receive(hello(`client-${subject}`));
             return received[0];
         });
@@ -281,7 +281,7 @@ describe("requests", () => {
         // Arrange
         const { authority, alice } = await setup();
         const grant = grantOf(alice.privateKey, ["request"]);
-        const { transport } = createInProcessTransport({ ...authority, connect: (connection) => authority.connect(connection, { subject: "bob", grant }) });
+        const { transport } = createInProcessTransport({ ...authority, connect: (connection) => authority.connect(connection, { subject: "bob", grants: [grant] }) });
         const owners = createInProcessTransport({ ...authority, connect: (connection) => authority.connect(connection, { subject: "alice" }) });
         const store = createStore<any>({});
         const lists: string[][] = [];
@@ -333,7 +333,7 @@ describe("serial", () => {
         const id = globalThis.crypto.randomUUID();
 
         // Act
-        const outcome = await node.write(ADDRESS, { id, path: "$.data.notes.n1", op: "set", value: "Hello", base: 0 }, "b", { subject: "bob", grant: grantOf(alice.privateKey, ["request"]) });
+        const outcome = await node.write(ADDRESS, { id, path: "$.data.notes.n1", op: "set", value: "Hello", base: 0 }, "b", { subject: "bob", grants: [grantOf(alice.privateKey, ["request"])] });
         const anonymous = await node.write(ADDRESS, { id: globalThis.crypto.randomUUID(), path: "$.data.notes.n1", op: "set", value: "Hello", base: 0 });
 
         // Assert

@@ -9,7 +9,7 @@ import { DEFAULT_SYNC_LIMITS, parseMessage, type SyncLimits } from "../Validate.
 import { createSyncWire, type SyncWire } from "../Wire.js";
 import { serialOf, type AppliedChange, type HistoryEntry, type NamespaceStorage, type StoredNamespace, type StoredRequest } from "./NamespaceStorage.js";
 import { mayTouch, pathSteps, patternCovers, type PathPattern } from "@punyts/state";
-import { actorOf, checkAccess, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
+import { actorOf, checkAccess, checkChange, grantPattern, type Access, type AccessAllowed, type GrantContext } from "./Grants.js";
 import { decryptServerBranch, encryptServerBranch } from "./ServerCrypto.js";
 import { MAX_BYTE_VALUE, MAX_RECORD_BYTES, byteRefsIn, recordOfBytePath, recordOfSegment, recordRootAbove, recordWriteProblem, bytesOfText, hashOfRef, mapByteValues, windowKeys, type ByteRef } from "../Bytes.js";
 
@@ -1235,6 +1235,17 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
     };
 
+    /** The value at a change's path now and once the change is applied, for `checkChange` */
+    const valuesOf = (change: Pick<Change, "path" | "op" | "value">): { before: unknown; after: unknown } => {
+        const before = store.get(change.path) as unknown;
+        const scratch = createStore<any>({});
+        if (before !== undefined) {
+            scratch.set("$.v", copyJson<any>(before));
+        }
+        applyChange(scratch, { path: "$.v", op: change.op, ...(change.value === undefined ? {} : { value: change.value }) });
+        return { before, after: scratch.get("$.v") as unknown };
+    };
+
     /** A client change whose byte values are references */
     const onExternalChange = (session: Session, received: Change) => {
         if (!isEphemeral(received.path) && holdsTooMany()) {
@@ -1244,15 +1255,13 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
         if (session.asRequest === true) {
             //a change a device applied after its token was fenced: a request, never a write
-            const context = options.access?.context();
-            const need = { address: options.access?.address ?? "", path: received.path };
-            const writes = options.access === undefined || context === undefined ? undefined : checkAccess(session.access, { ...need, right: "write" }, context);
-            const asks = writes === undefined || writes.ok ? writes : checkAccess(session.access, { ...need, right: "request" }, context as GrantContext);
-            if (asks !== undefined && !asks.ok) {
+            const checked = options.access === undefined ? undefined : checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received) }, options.access.context());
+            if (checked !== undefined && !checked.ok) {
                 rejected(session, received, "no write or request access");
-                ack(session, { id: received.id, result: "rejected", reason: asks.reason, code: "access" });
+                ack(session, { id: received.id, result: "rejected", reason: checked.reason, code: "access" });
                 return;
             }
+            const asks = checked?.allowed;
             if (isSecret(received.path)) {
                 rejected(session, received, "secret");
                 ack(session, { id: received.id, result: "rejected", reason: `${received.path} is secret: it is never kept as a request`, code: "invalid" });
@@ -1262,19 +1271,15 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             return;
         }
         if (options.access !== undefined) {
-            const context = options.access.context();
-            const allowed = checkAccess(session.access, { address: options.access.address, path: received.path, right: "write" }, context);
-            //without write, a session that may request the path asks for the change
-            const asking = allowed.ok || session.access === undefined
-                ? undefined
-                : checkAccess(session.access, { address: options.access.address, path: received.path, right: "request" }, context);
-            if (asking?.ok === true && !isSecret(received.path)) {
-                makeRequest(session, received, asking);
+            //written where a write covers what the change alters; without write, a session that may request it asks
+            const allowed = checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received) }, options.access.context());
+            if (allowed.ok && allowed.right === "request" && !isSecret(received.path)) {
+                makeRequest(session, received, allowed.allowed);
                 return;
             }
-            if (!allowed.ok) {
+            if (!allowed.ok || allowed.right === "request") {
                 rejected(session, received, "no write access");
-                ack(session, { id: received.id, result: "rejected", reason: allowed.reason, code: "access" });
+                ack(session, { id: received.id, result: "rejected", reason: allowed.ok ? `${received.path} is secret: it is never kept as a request` : allowed.reason, code: "access" });
                 return;
             }
         }

@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- **An access carries a list of grants, and a write is checked by what it changes.** Breaking: `Access.grant` is
+  `Access.grants`, one token per permission entry; `checkAccess` allows a right when any token allows it. The
+  authority checks a change with `checkChange`: it lists the paths the change alters (`touchedPaths`, down to the
+  session's deepest write or request pattern), applies it when `write` covers every one, keeps it as one request when
+  some are covered only by `request`, and refuses it naming the first path neither covers. A record write then needs
+  write on the fields it changes only. Covered by `src/authority/Grants.test.ts` ("touchedPaths", "record and field
+  rights at the owner node").
 - **Licensed under Apache-2.0 instead of MIT.** Apache-2.0 is as permissive as MIT and adds a patent grant. Releases
   before this one remain under MIT.
 - **The cold tier.** `TieredByteStore` is a `ByteStore` over a warm and a cold store: puts go warm, a read finds

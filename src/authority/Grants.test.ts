@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { SyncMessage } from "../Messages.js";
 import { createAuthority } from "./Authority.js";
 import { compilePattern, type PathPattern } from "@punyts/state";
-import { addressPath, generateGrantKey, grantPattern, patternReach, readGrant, RevocationList, signGrant, verifyGrant } from "./Grants.js";
+import { addressPath, touchedPaths, generateGrantKey, grantPattern, patternReach, readGrant, RevocationList, signGrant, verifyGrant } from "./Grants.js";
 import type { GrantClaims, GrantKey } from "./Grants.js";
 import { createMemoryNamespaceStorage } from "./NamespaceStorage.js";
 import { createAuthorityUpstream, createRelay } from "./Relay.js";
@@ -116,10 +116,10 @@ describe("grants at the relay and the owner node", () => {
 
         // Act
         relay.subscribe(ADDRESS, "$.data", undefined, none.listener, { subject: "bob" });
-        relay.subscribe(ADDRESS, "$.data", undefined, expired.listener, { subject: "bob", grant: root(alice.privateKey, { expires: NOW - 1 }) });
-        relay.subscribe(ADDRESS, "$.data", undefined, wasRevoked.listener, { subject: "bob", grant: revoked });
+        relay.subscribe(ADDRESS, "$.data", undefined, expired.listener, { subject: "bob", grants: [root(alice.privateKey, { expires: NOW - 1 })] });
+        relay.subscribe(ADDRESS, "$.data", undefined, wasRevoked.listener, { subject: "bob", grants: [revoked] });
         relay.subscribe(ADDRESS, "$.data", undefined, mine.listener, { subject: "alice" });
-        const kept = relay.subscribe(ADDRESS, "$.data.notes", undefined, granted.listener, { subject: "bob", grant: root(alice.privateKey) });
+        const kept = relay.subscribe(ADDRESS, "$.data.notes", undefined, granted.listener, { subject: "bob", grants: [root(alice.privateKey)] });
         await tick();
         clock = NOW + HOUR;
         kept.renew();
@@ -141,8 +141,8 @@ describe("grants at the relay and the owner node", () => {
         const fromAlice = root(alice.privateKey);
         const toCarol = signGrant({ kid: "bob-1", issuer: "bob", subject: "carol", owner: "alice", pattern: "$.apps.notes.data.notes", rights: ["read"], issued: NOW, expires: NOW + HOUR, parent: fromAlice }, bob.privateKey);
         const [bobReads, carolReads, aliceReads] = [listener(), listener(), listener()];
-        top.subscribe(ADDRESS, "$.data", undefined, bobReads.listener, { subject: "bob", grant: fromAlice });
-        below.subscribe(ADDRESS, "$.data.notes", undefined, carolReads.listener, { subject: "carol", grant: toCarol });
+        top.subscribe(ADDRESS, "$.data", undefined, bobReads.listener, { subject: "bob", grants: [fromAlice] });
+        below.subscribe(ADDRESS, "$.data.notes", undefined, carolReads.listener, { subject: "carol", grants: [toCarol] });
         top.subscribe(ADDRESS, "$.data", undefined, aliceReads.listener, { subject: "alice" });
         await tick();
 
@@ -164,7 +164,7 @@ describe("grants at the relay and the owner node", () => {
         const relay = createRelay(node.upstream, { sweep: false, now: () => NOW, grants: { keyOf } });
         const grant = root(alice.privateKey, { pattern: "$.apps.notes.data.notes.*.title", rights: ["read"] });
         const seen: { welcome?: unknown; changes: unknown[] } = { changes: [] };
-        relay.subscribe(ADDRESS, "$.data", undefined, { welcome: (welcome) => (seen.welcome = "value" in welcome ? welcome.value : undefined), changes: (batch) => seen.changes.push(...batch.changes.map((change) => [change.op, change.path, change.value])) }, { subject: "bob", grant });
+        relay.subscribe(ADDRESS, "$.data", undefined, { welcome: (welcome) => (seen.welcome = "value" in welcome ? welcome.value : undefined), changes: (batch) => seen.changes.push(...batch.changes.map((change) => [change.op, change.path, change.value])) }, { subject: "bob", grants: [grant] });
         await tick();
 
         // Act
@@ -190,7 +190,7 @@ describe("grants at the relay and the owner node", () => {
         const authority = await createAuthority({ namespace: "alice.notes", storage: createMemoryNamespaceStorage(), initial: { data: { notes: {} } }, access: { address: ADDRESS, context: () => ({ keyOf, now: NOW, revoked: (id) => revocations.has(id) }) } });
         const grant = root(alice.privateKey, { pattern: "$.apps.notes.data.notes" });
         const received: SyncMessage[] = [];
-        const session = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grant });
+        const session = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grants: [grant] });
         session.receive(JSON.stringify({ type: "hello", namespace: "alice.notes", revision: 0, clientId: "b", protocol: 4 }));
         const change = (id: string, path: string) => session.receive(JSON.stringify({ type: "change", change: { id, path, op: "set", value: "x", base: 0 } }));
 
@@ -204,7 +204,7 @@ describe("grants at the relay and the owner node", () => {
         const acks = received.filter((message) => message.type === "ack");
         expect(acks).toEqual([
             { type: "ack", id: "c1", result: "applied", revision: 1 },
-            { type: "ack", id: "c2", result: "rejected", reason: "the grant does not let bob write $.data.other of alice/apps/notes", code: "access" },
+            { type: "ack", id: "c2", result: "rejected", reason: "the grants do not let bob write $.data.other of alice/apps/notes", code: "access" },
             { type: "ack", id: "c3", result: "rejected", reason: "revoked", code: "access" }
         ]);
     });
@@ -222,5 +222,84 @@ describe("grants of records", () => {
         // Assert
         expect(refused).toEqual([undefined, undefined, undefined, undefined]);
         expect(root).toBeDefined();
+    });
+});
+
+describe("touchedPaths", () => {
+    it("should list the fields a record write alters, a new record's fields, and a removed record whole", () => {
+        // Arrange
+        const before = { title: "One", body: "Text", tags: ["a"] };
+
+        // Act
+        const edited = touchedPaths("$.data.notes.n1", before, { title: "Two", body: "Text", tags: ["a", "b"] }, 1);
+        const added = touchedPaths("$.data.notes.n2", undefined, { title: "New", body: "" }, 1);
+        const removed = touchedPaths("$.data.notes.n1", before, undefined, 1);
+        const whole = touchedPaths("$.data.notes.n1", before, { title: "Two", body: "Text", tags: ["a"] }, 0);
+
+        // Assert
+        expect(edited).toEqual(["$.data.notes.n1.title", "$.data.notes.n1.tags"]);
+        expect(added).toEqual(["$.data.notes.n2.title", "$.data.notes.n2.body"]);
+        expect(removed).toEqual(["$.data.notes.n1"]);
+        expect(whole).toEqual(["$.data.notes.n1"]);
+    });
+});
+
+describe("record and field rights at the owner node", () => {
+    /** Bob's session over Alice's notes with these grants, a note n1 already there; answers his acks */
+    const session = async (grants: (privateKey: string) => string[]) => {
+        const { alice, keyOf } = keys();
+        const authority = await createAuthority({
+            namespace: "alice.notes",
+            storage: createMemoryNamespaceStorage(),
+            initial: { data: { notes: { n1: { title: "One", body: "Text" } } } },
+            access: { address: ADDRESS, context: () => ({ keyOf, now: NOW }) }
+        });
+        const received: SyncMessage[] = [];
+        const bob = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grants: grants(alice.privateKey) });
+        bob.receive(JSON.stringify({ type: "hello", namespace: "alice.notes", revision: 0, clientId: "b", protocol: 4 }));
+        const send = (id: string, path: string, op: string, value?: unknown) => bob.receive(JSON.stringify({ type: "change", change: { id, path, op, ...(value === undefined ? {} : { value }), base: 0 } }));
+        const acks = () => received.filter((message) => message.type === "ack").map((message) => [(message as { id: string }).id, (message as { result: string }).result]);
+        return { send, acks, authority };
+    };
+    const read = (privateKey: string) => root(privateKey, { pattern: "$.apps.notes.data", rights: ["read"] });
+
+    it("should apply a whole-record write that alters only a field Bob may write, and refuse one that alters another", async () => {
+        // Arrange
+        const { send, acks } = await session((key) => [read(key), root(key, { pattern: "$.apps.notes.data.notes.*.title", rights: ["write"] })]);
+
+        // Act
+        send("c1", "$.data.notes.n1", "set", { title: "Two", body: "Text" });
+        send("c2", "$.data.notes.n1", "set", { title: "Two", body: "Changed" });
+        send("c3", "$.data.notes.n2", "set", { title: "New" });
+        send("c4", "$.data.notes.n2", "set", { title: "New", body: "More" });
+        send("c5", "$.data.notes.n1", "delete");
+
+        // Assert
+        expect(acks()).toEqual([["c1", "applied"], ["c2", "rejected"], ["c3", "applied"], ["c4", "rejected"], ["c5", "rejected"]]);
+    });
+
+    it("should let a record right delete its record and write its fields, and no other record", async () => {
+        // Arrange
+        const { send, acks } = await session((key) => [read(key), root(key, { pattern: "$.apps.notes.data.notes.n1", rights: ["write"] })]);
+
+        // Act
+        send("c1", "$.data.notes.n1", "merge", { body: "Changed" });
+        send("c2", "$.data.notes.n2", "set", { title: "New" });
+        send("c3", "$.data.notes.n1", "delete");
+
+        // Assert
+        expect(acks()).toEqual([["c1", "applied"], ["c2", "rejected"], ["c3", "applied"]]);
+    });
+
+    it("should keep a change as one request when it alters a field Bob may only request", async () => {
+        // Arrange
+        const { send, acks } = await session((key) => [root(key, { pattern: "$.apps.notes.data", rights: ["read", "request"] }), root(key, { pattern: "$.apps.notes.data.notes.*.title", rights: ["write"] })]);
+
+        // Act
+        send("c1", "$.data.notes.n1", "set", { title: "Two", body: "Text" });
+        send("c2", "$.data.notes.n1", "set", { title: "Three", body: "Changed" });
+
+        // Assert
+        expect(acks()).toEqual([["c1", "applied"], ["c2", "requested"]]);
     });
 });

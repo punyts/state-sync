@@ -28,7 +28,7 @@ const setup = async (extra: { maxUnsaved?: number; secret?: string[] } = {}) => 
     });
     const join = (subject: string, grant?: string) => {
         const received: SyncMessage[] = [];
-        const session = connectJson(authority, (message) => received.push(message), () => undefined, grant === undefined ? { subject } : { subject, grant });
+        const session = connectJson(authority, (message) => received.push(message), () => undefined, grant === undefined ? { subject } : { subject, grants: [grant] });
         session.receive(hello(`client-${subject}`));
         const of = <T extends SyncMessage["type"]>(type: T) => received.filter((message): message is Extract<SyncMessage, { type: T }> => message.type === type);
         return { session, of };
@@ -119,7 +119,7 @@ describe("a held authority", () => {
         authority.release(hold);
 
         // Act
-        const ack: Omit<AckMessage, "type"> = await authority.order({ id: "f1", path: "$.data.notes.n1", op: "set", value: "Late", base: 0 }, { clientId: "token:t1", access: { subject: "bob", grant: grant(["read", "write"]) } }, { asRequest: true });
+        const ack: Omit<AckMessage, "type"> = await authority.order({ id: "f1", path: "$.data.notes.n1", op: "set", value: "Late", base: 0 }, { clientId: "token:t1", access: { subject: "bob", grants: [grant(["read", "write"])] } }, { asRequest: true });
 
         // Assert
         expect(ack).toMatchObject({ id: "f1", result: "requested" });
