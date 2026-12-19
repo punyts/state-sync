@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **A sync message may be 16 MiB.** `DEFAULT_SYNC_LIMITS.maxMessageSize` went from 4 MiB to 16 MiB, so a welcome
+  snapshot of an app instance with several MB of shared datasets reaches its client; past the limit the client dropped
+  it and the page waited for ever. Test: `src/Validate.test.ts`.
 - **An access carries a list of grants, and a write is checked by what it changes.** Breaking: `Access.grant` is
   `Access.grants`, one token per permission entry; `checkAccess` allows a right when any token allows it. The
   authority checks a change with `checkChange`: it lists the paths the change alters (`touchedPaths`, down to the

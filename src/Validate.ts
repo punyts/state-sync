@@ -22,7 +22,7 @@ export interface SyncLimits {
 }
 
 export const DEFAULT_SYNC_LIMITS: Readonly<SyncLimits> = Object.freeze({
-    maxMessageSize: 4 * 1024 * 1024,
+    maxMessageSize: 16 * 1024 * 1024,
     maxChanges: 1000,
     maxDepth: 64,
     maxPathLength: 1024,
