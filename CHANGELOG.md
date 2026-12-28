@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- **`ByteObjects`, a port for byte contents kept as objects.** Write, ranged read, copy, remove and list by key, with
+  `memoryByteObjects` for tests; a byte store keeps contents there instead of in its own rows. Covered by
+  statenet-pg's `src/state/bytes.test.ts`.
 - **The byte tier asks each owner's limit.** `ByteTier` takes `limitOf(owner)` in place of `maxOwnerBytes`, and `limit(owner)`
   answers it, so an org the server gives more storage keeps more bytes. Breaking. Test: `src/authority/Bytes.test.ts`.
 - **A sync message may be 16 MiB.** `DEFAULT_SYNC_LIMITS.maxMessageSize` went from 4 MiB to 16 MiB, so a welcome

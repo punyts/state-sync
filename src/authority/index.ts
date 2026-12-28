@@ -7,3 +7,4 @@ export * from "./Grants.js";
 export * from "./Ownership.js";
 export * from "./ByteTier.js";
 export * from "./TieredByteStore.js";
+export * from "./ByteObjects.js";
