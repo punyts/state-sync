@@ -25,7 +25,7 @@ afterEach(() => {
     authorities = [];
 });
 
-const setup = async (options: { maxOwnerBytes?: number } = {}) => {
+const setup = async (options: { limitOf?: (owner: string) => number } = {}) => {
     const store = createMemoryByteStore();
     const tier = new ByteTier(store, options);
     const authority = await createAuthority({ namespace: NAMESPACE, storage: createMemoryNamespaceStorage(), createParents: true, history: 10, bytes: { tier, owner: OWNER } });
@@ -145,7 +145,7 @@ describe("byte values", () => {
 
     it("should refuse bytes past the owner's quota", async () => {
         // Arrange
-        const { authority } = await setup({ maxOwnerBytes: 3000 });
+        const { authority } = await setup({ limitOf: () => 3000 });
 
         // Act
         const first = authority.submit({ id: "c1", path: "$.data.a", op: "set", value: { init: text(2000) }, base: 0 }, { clientId: "x" });
@@ -154,6 +154,20 @@ describe("byte values", () => {
         // Assert
         expect(first.result).toBe("applied");
         expect(second.result).toBe("rejected");
+    });
+
+    it("should ask the limit of each owner it holds bytes for", () => {
+        // Arrange
+        const tier = new ByteTier(createMemoryByteStore(), { limitOf: (owner) => (owner === "big" ? 5000 : 1000) });
+
+        // Act
+        const big = tier.hold("big", bytesOf(2000));
+        const small = tier.hold("small", bytesOf(2000));
+
+        // Assert
+        expect(big).toBeDefined();
+        expect(small).toBeUndefined();
+        expect(tier.limit("big")).toBe(5000);
     });
 
     it("should serve the bytes of a path to the node's own reads", async () => {

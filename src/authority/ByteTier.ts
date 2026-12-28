@@ -170,14 +170,18 @@ export class ByteTier {
     private readonly loading = new Map<string, Promise<void>>();
     private readonly flushing = new Map<string, Promise<void>>();
     private readonly maxHotBytes: number;
-    private readonly maxOwnerBytes: number;
+    private readonly limitOf: (owner: string) => number;
 
     constructor(
         readonly store: ByteStore,
-        options: { readonly maxHotBytes?: number; readonly maxOwnerBytes?: number } = {}
+        options: {
+            readonly maxHotBytes?: number;
+            /** The bytes an owner may keep: `MAX_OWNER_BYTES` for every owner by default. Asked at each hold, so it must answer synchronously */
+            readonly limitOf?: (owner: string) => number;
+        } = {}
     ) {
         this.maxHotBytes = options.maxHotBytes ?? MAX_HOT_BYTES;
-        this.maxOwnerBytes = options.maxOwnerBytes ?? MAX_OWNER_BYTES;
+        this.limitOf = options.limitOf ?? (() => MAX_OWNER_BYTES);
     }
 
     /** Learns an owner's hashes and usage from the store, once */
@@ -207,6 +211,11 @@ export class ByteTier {
         return total;
     }
 
+    /** The bytes an owner may keep */
+    limit(owner: string): number {
+        return this.limitOf(owner);
+    }
+
     /** The size of the bytes an owner holds under a hash, here or in the store */
     sizeOf(owner: string, hash: string): number | undefined {
         return this.known.get(owner)?.get(hash);
@@ -228,7 +237,7 @@ export class ByteTier {
             hashes = new Map();
             this.known.set(owner, hashes);
         }
-        if (!hashes.has(hash) && this.usage(owner) + bytes.byteLength > this.maxOwnerBytes) {
+        if (!hashes.has(hash) && this.usage(owner) + bytes.byteLength > this.limitOf(owner)) {
             report(CATEGORY, "Refused %s bytes of %s: over its quota", [bytes.byteLength, owner]);
             return undefined;
         }
