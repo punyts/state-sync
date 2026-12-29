@@ -7,4 +7,7 @@ export * from "./Grants.js";
 export * from "./Ownership.js";
 export * from "./ByteTier.js";
 export * from "./TieredByteStore.js";
-export * from "./ByteObjects.js";
+export * from "./ObjectStore.js";
+export * from "./ObjectEpochStorage.js";
+export * from "./WriteBehindStorage.js";
+export * from "./RecordJournal.js";

@@ -1,8 +1,23 @@
 # Changelog
 
 ## Unreleased
-- **`ByteObjects`, a port for byte contents kept as objects.** Write, ranged read, copy, remove and list by key, with
-  `memoryByteObjects` for tests; a byte store keeps contents there instead of in its own rows. Covered by
+- **`WriteBehindStorage.holds(address)`** says whether a save of the namespace still waits to be written; the
+  aggregate answers nodes from it. Test: `src/authority/WriteBehindStorage.test.ts`.
+- **`ObjectEpochStorage`, the record of namespaces in an object store.** Each namespace is one object,
+  `<workspace>/state/<address>/namespace.json` (`{ epoch, stored }`), put with `If-Match` on the ETag it read; an older
+  epoch is refused (`FencedError`); a batch is written as one object first and rolled forward on load; undo history is
+  kept to 100. An address with no workspace has no record. Log objects name the epoch; a writer caches at most 1,000
+  namespaces; a batch is written in every folder it touches. Test: `src/authority/ObjectEpochStorage.test.ts`.
+- **`WriteBehindStorage`, saves held up to a second.** Answers a save at once and writes the newest save of each
+  namespace within `flushMs`, except the addresses `writeThrough` names, which are written before the save is
+  answered; a fenced write is dropped and reported, a failed one retried. A removal waits out a write under way;
+  `flush` retries until its deadline and throws when saves are still held. Test: `src/authority/WriteBehindStorage.test.ts`.
+- **`RecordJournal`.** Writes `statenet/journal/<ms>-<node>-<n>.json` after each write to the record and reads back
+  what an index missed. Test: `src/authority/RecordJournal.test.ts`.
+- **`ByteObjects` is `ObjectStore`.** Breaking. It also has conditional puts (`ifMatch`, `ifNoneMatch`) and
+  `PreconditionFailed`.
+- **`ObjectStore`, a port for byte contents kept as objects.** Write, ranged read, copy, remove and list by key, with
+  `memoryObjectStore` for tests; a byte store keeps contents there instead of in its own rows. Covered by
   statenet-pg's `src/state/bytes.test.ts`.
 - **The byte tier asks each owner's limit.** `ByteTier` takes `limitOf(owner)` in place of `maxOwnerBytes`, and `limit(owner)`
   answers it, so an org the server gives more storage keeps more bytes. Breaking. Test: `src/authority/Bytes.test.ts`.
