@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Written bytes leave memory once stored.** `ByteTier.flush` drops a byte value it stored unless it was read since
+  it was held; bytes read stay, oldest leaving first past `maxHotBytes`. Fix: a node that only writes bytes (an upload,
+  the host's asset load) kept up to 256 MiB of them per workspace after they were stored. `Bytes.test.ts` ("should let
+  written bytes leave memory once stored, and keep bytes read").
 - **`WriteBehindStorage.holds(address)`** says whether a save of the namespace still waits to be written; the
   aggregate answers nodes from it. Test: `src/authority/WriteBehindStorage.test.ts`.
 - **`ObjectEpochStorage`, the record of namespaces in an object store.** Each namespace is one object,

@@ -147,6 +147,8 @@ interface HotEntry {
     readonly bytes: Uint8Array;
     /** Not yet in the warm tier: kept until `flush` stores it */
     pending: boolean;
+    /** Read here since it was held: a stored value stays in memory only then, as bytes a writer only wrote are not read again soon */
+    read?: boolean;
 }
 
 /** The category of the byte tiers' reports: owners, counts and sizes, never hashes or bytes */
@@ -158,8 +160,8 @@ const keyOf = (owner: string, hash: string) => `${owner}:${hash}`;
  * The hot tier over a warm `ByteStore`, shared by every authority of a node. `hold` takes bytes an authority is
  * committing (hashed at once, stored on the next `flush`, which the authority runs before it saves the namespace, so a
  * saved reference always has its bytes); `read` serves bytes from memory or the store and keeps them in memory, and
- * `readAhead` loads the bytes a reader is about to need. Bytes already stored leave memory oldest first once
- * `maxHotBytes` is passed. It keeps each owner's hashes and usage in memory (`load`), so quota and reference checks are
+ * `readAhead` loads the bytes a reader is about to need. Bytes only written leave memory once stored; bytes read leave
+ * oldest first once `maxHotBytes` is passed. It keeps each owner's hashes and usage in memory (`load`), so quota and reference checks are
  * synchronous
  */
 export class ByteTier {
@@ -257,6 +259,12 @@ export class ByteTier {
                 const put = await this.store.put(owner, entry.bytes, entry.bytes.byteLength);
                 if (put.kind !== "stored") throw new Error(`The byte store refused a value of ${owner}: ${put.kind}`);
                 entry.pending = false;
+                // bytes written and not read since leave memory once stored: an upload or a load is not read back here
+                const key = keyOf(owner, entry.hash);
+                if (entry.read !== true && this.hot.get(key) === entry) {
+                    this.hot.delete(key);
+                    this.hotBytes -= entry.bytes.byteLength;
+                }
             }
             if (pending.length > 0) report(CATEGORY, "Stored %s byte values of %s", [pending.length, owner]);
             this.trim();
@@ -272,12 +280,13 @@ export class ByteTier {
             //used again: the newest in the order bytes leave memory
             this.hot.delete(keyOf(owner, hash));
             this.hot.set(keyOf(owner, hash), held);
+            held.read = true;
             return held.bytes;
         }
         const opened = await this.store.open(owner, hash);
         if (opened === undefined) return undefined;
         const bytes = await readAll(opened);
-        this.keep({ owner, hash, bytes, pending: false });
+        this.keep({ owner, hash, bytes, pending: false, read: true });
         return bytes;
     }
 

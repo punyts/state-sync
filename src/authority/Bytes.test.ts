@@ -170,6 +170,25 @@ describe("byte values", () => {
         expect(tier.limit("big")).toBe(5000);
     });
 
+    it("should let written bytes leave memory once stored, and keep bytes read", async () => {
+        // Arrange
+        const tier = new ByteTier(createMemoryByteStore());
+        const written = tier.hold("owner", bytesOf(2000));
+        const read = tier.hold("owner", bytesOf(3000));
+        await tier.flush("owner");
+        await tier.read("owner", read?.["@bytes"] as string);
+        const later = tier.hold("owner", bytesOf(4000));
+        const readBeforeStored = await tier.read("owner", later?.["@bytes"] as string);
+
+        // Act
+        await tier.flush("owner");
+
+        // Assert: the bytes read from the store and the bytes read before they were stored stay
+        expect(tier.hotSize()).toBe(3000 + 4000);
+        expect(readBeforeStored?.byteLength).toBe(4000);
+        expect((await tier.read("owner", written?.["@bytes"] as string))?.byteLength).toBe(2000);
+    });
+
     it("should serve the bytes of a path to the node's own reads", async () => {
         // Arrange
         const { authority } = await setup();
