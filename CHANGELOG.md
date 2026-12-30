@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **An owner node can let go of idle namespaces.** `OwnerNodeOptions.idleMs`: at a renewal, a namespace no write or
+  reader (`authorityOf`) reached for that long and no session is connected to stops ordering, waits until durable and
+  is released; a write, reader or session meanwhile keeps it, and the next write takes it again. Without it a node
+  keeps every namespace until another claims it. `Authority.sessions()` counts the connected sessions.
+  `Ownership.test.ts` ("should let go of a namespace idle for idleMs with no session, keep a used or connected one, and
+  take it again on a write").
 - **An `add` right: add records without changing others.** `GrantRight` has `add`: a change that makes a new item at
   or below the authority's `addAt` pattern (absent before) is allowed by an `add` grant covering the item; it changes
   nothing already there. Handlers get `ChangeContext.by` (`subject`, `actor`) of a session's or a decided request's

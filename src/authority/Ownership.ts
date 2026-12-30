@@ -295,15 +295,23 @@ export interface OwnerNodeOptions {
     /** Tells when this node starts or stops owning a namespace, with the epoch */
     readonly onOwner?: (address: string, owning: boolean, epoch: number) => void;
     readonly renewEveryMs?: number;
+    /**
+     * Lets go of a namespace no write or reader reached for this long and no session is connected to, at a renewal: its
+     * authority closes once it is durable, and the next write takes it again. Without it a node keeps every namespace it
+     * took until another claims it, so a node that writes many namespaces once (an asset load) keeps them all open
+     */
+    readonly idleMs?: number;
     /** The clock, for tests */
     readonly now?: () => number;
 }
 
 interface Hosted {
     readonly epoch: number;
-    /** False while handing off: writes queue for the new owner */
+    /** False while handing off or letting go: writes queue meanwhile */
     ordering: boolean;
     readonly queue: QueuedWrite[];
+    /** When a write or a reader last reached it, by the node's clock */
+    used: number;
 }
 
 /** Plain authorities over epoch storage, one per namespace: the host of an owner node that has none of its own */
@@ -359,6 +367,7 @@ export class OwnerNode implements NodePeer {
     /** One timer renews every hosted namespace's lease in one call, so the store sees one write per interval */
     private renewTimer?: ReturnType<typeof setInterval>;
     private renewing = false;
+    private lettingGo = false;
     private readonly now: () => number;
     /** Namespaces a device holds the write token of: never handed off or moved until it ends */
     private readonly pinned = new Set<string>();
@@ -398,7 +407,9 @@ export class OwnerNode implements NodePeer {
     /** The authority of a namespace this node owns */
     async authorityOf(address: string): Promise<Authority | undefined> {
         const hosted = this.hosted.get(address);
-        return hosted === undefined ? undefined : this.host.authority(address, hosted.epoch);
+        if (hosted === undefined) return undefined;
+        hosted.used = this.now();
+        return this.host.authority(address, hosted.epoch);
     }
 
     /** The epoch this node owns a namespace under, or undefined */
@@ -445,6 +456,7 @@ export class OwnerNode implements NodePeer {
         }
         const hosted = this.hosted.get(address) ?? (await this.taking.get(address));
         if (hosted !== undefined && this.hosted.get(address) === hosted) {
+            hosted.used = this.now();
             this.options.policy?.record(address, via);
             if (!hosted.ordering) {
                 return new Promise((done) => hosted.queue.push({ change, ...(access === undefined ? {} : { access }), done }));
@@ -581,7 +593,7 @@ export class OwnerNode implements NodePeer {
         }
         const start = performance.now();
         const epoch = record.epoch;
-        const hosted: Hosted = { epoch, ordering: true, queue: [] };
+        const hosted: Hosted = { epoch, ordering: true, queue: [], used: this.now() };
         this.hosted.set(address, hosted);
         this.movedTo.delete(address);
         try {
@@ -647,6 +659,69 @@ export class OwnerNode implements NodePeer {
         }
         finally {
             this.renewing = false;
+        }
+        this.letGoIdle();
+    }
+
+    /** Lets go of the namespaces idle for `idleMs`, one at a time so a node with thousands closes them without a burst */
+    private letGoIdle(): void {
+        const idleMs = this.options.idleMs;
+        if (idleMs === undefined || this.lettingGo || this.stopped) {
+            return;
+        }
+        const before = this.now() - idleMs;
+        const idle = [...this.hosted].filter(([address, hosted]) => hosted.used <= before && hosted.ordering && !this.pinned.has(address));
+        if (idle.length === 0) {
+            return;
+        }
+        this.lettingGo = true;
+        void (async () => {
+            let count = 0;
+            for (const [address, hosted] of idle) {
+                if (this.stopped) break;
+                if (await this.letGo(address, hosted).catch(() => false)) count++;
+            }
+            if (count > 0) report(CATEGORY, "Node %s let go of %s idle namespaces", [this.id, count]);
+        })().finally(() => {
+            this.lettingGo = false;
+        });
+    }
+
+    /**
+     * Lets go of one idle namespace: stops ordering, waits until it is durable, and closes its authority, unless a write,
+     * a reader or a session reached it meanwhile, when it orders again. True when it let go
+     */
+    private async letGo(address: string, hosted: Hosted): Promise<boolean> {
+        if (this.hosted.get(address) !== hosted || !hosted.ordering || this.pinned.has(address)) {
+            return false;
+        }
+        const used = hosted.used;
+        const authority = await this.host.authority(address, hosted.epoch);
+        if (authority.sessions() > 0) {
+            return false;
+        }
+        hosted.ordering = false;
+        try {
+            await authority.whenDurable();
+            await authority.flush();
+        }
+        catch (error) {
+            this.resume(address, hosted);
+            throw error;
+        }
+        if (this.hosted.get(address) !== hosted || hosted.used !== used || hosted.queue.length > 0 || authority.sessions() > 0 || this.pinned.has(address)) {
+            this.resume(address, hosted);
+            return false;
+        }
+        await this.release(address, hosted);
+        return true;
+    }
+
+    /** Orders again after a let-go that did not happen, the writes that queued meanwhile first */
+    private resume(address: string, hosted: Hosted): void {
+        hosted.ordering = true;
+        for (const { change, access, done } of hosted.queue.splice(0)) {
+            void this.order(address, hosted, change, access).then(done);
         }
     }
 

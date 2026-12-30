@@ -303,6 +303,8 @@ export interface Authority {
     /** Sends a named event to every welcomed client */
     emit: (name: string, value?: JsonValue) => void;
     revision: () => number;
+    /** The client sessions connected now: an owner node lets go of an idle namespace only while it has none */
+    sessions: () => number;
     /** How far the namespace is durable: every change up to this revision is saved, or ephemeral */
     durable: () => number;
     /** Resolves once the namespace is durable up to a revision, the current one by default */
@@ -1837,6 +1839,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             }
         },
         revision: () => revision,
+        sessions: () => sessions.size,
         durable: () => durableRevision,
         whenDurable: (at = revision) => {
             //a revision no durable change reached is durable already: only ephemeral changes came after the watermark

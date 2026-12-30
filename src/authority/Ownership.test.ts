@@ -179,6 +179,32 @@ describe("OwnerNode", () => {
         expect(calls.at(-1)).toEqual(["u1/a1/one", "u1/a1/three"]);
     });
 
+    it("should let go of a namespace idle for idleMs with no session, keep a used or connected one, and take it again on a write", async () => {
+        // Arrange
+        let clock = 1000;
+        const { node, storage } = cluster(() => clock, { idleMs: 500, renewEveryMs: 10, leaseMs: 60_000 });
+        const a = node("a");
+        for (const address of ["u1/a1/idle", "u1/a1/used", "u1/a1/connected"]) {
+            await a.write(address, change("$.data.log.x", 1));
+        }
+        const connected = await a.authorityOf("u1/a1/connected");
+        connected?.connect({ send: () => undefined, close: () => undefined });
+
+        // Act
+        clock += 400;
+        await a.write("u1/a1/used", change("$.data.log.y", 2));
+        clock += 200;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        const owned = a.owned().sort();
+        const outcome = await a.write("u1/a1/idle", change("$.data.log.z", 3));
+        await a.stop();
+
+        // Assert
+        expect(owned).toEqual(["u1/a1/connected", "u1/a1/used"]);
+        expect((await storage.load("u1/a1/idle"))?.state).toMatchObject({ data: { log: { x: 1 } } });
+        expect(outcome.result).toBe("applied");
+    });
+
     it("should take over the namespaces of a node that is gone once their leases run out, and not before", async () => {
         // Arrange
         let clock = 5_000_000;
