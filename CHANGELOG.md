@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **An `add` right: add records without changing others.** `GrantRight` has `add`: a change that makes a new item at
+  or below the authority's `addAt` pattern (absent before) is allowed by an `add` grant covering the item; it changes
+  nothing already there. Handlers get `ChangeContext.by` (`subject`, `actor`) of a session's or a decided request's
+  writer. Test: `Grants.test.ts` ("should let an add right make new records and change none that are there").
 - **Written bytes leave memory once stored.** `ByteTier.flush` drops a byte value it stored unless it was read since
   it was held; bytes read stay, oldest leaving first past `maxHotBytes`. Fix: a node that only writes bytes (an upload,
   the host's asset load) kept up to 256 MiB of them per workspace after they were stored. `Bytes.test.ts` ("should let

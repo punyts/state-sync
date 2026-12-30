@@ -3,8 +3,12 @@ import type { KeyObject } from "node:crypto";
 import { compilePattern, pathSteps, patternContains, patternCovers, stepAdmits, type PathPattern } from "@punyts/state";
 import { RECORD_INNER_STEPS } from "../Bytes.js";
 
-/** What a grant lets its subject do under its pattern: read, write, or ask for a write that waits for a decision (request) */
-export type GrantRight = "read" | "write" | "request";
+/**
+ * What a grant lets its subject do under its pattern: read, write, ask for a write that waits for a decision (request),
+ * or add an item where none was without changing any item that is there (add; the namespace says what an item is,
+ * `checkChange`'s `addAt`)
+ */
+export type GrantRight = "read" | "write" | "request" | "add";
 
 /**
  * A right to read or write the paths a pattern covers under one owner (docs/design/statenet-permissions.md, "Tokens"),
@@ -331,7 +335,17 @@ export const touchedPaths = (path: string, before: unknown, after: unknown, dept
  */
 export const checkChange = (
     access: Access | undefined,
-    need: { readonly address: string; readonly path: string; readonly values: () => { readonly before: unknown; readonly after: unknown } },
+    need: {
+        readonly address: string;
+        readonly path: string;
+        readonly values: () => { readonly before: unknown; readonly after: unknown };
+        /**
+         * What an item of the namespace is, as a pattern of its paths (`$.data.records.*` for a dataset's records): an
+         * `add` grant covering an item lets a change make that item, and everything in it, where nothing was. Absent,
+         * `add` gives nothing
+         */
+        readonly addAt?: string;
+    },
     context: GrantContext
 ): ChangeAllowed | { readonly ok: false; readonly reason: string } => {
     const whole = { address: need.address, path: need.path };
@@ -345,18 +359,48 @@ export const checkChange = (
         const pattern = claims === undefined ? undefined : grantPattern(claims.pattern);
         return claims !== undefined && pattern !== undefined && claims.subject === access?.subject && claims.owner === at.owner && (claims.rights.includes("write") || claims.rights.includes("request")) && patternReach(pattern, at.path) === "below" ? [pattern] : [];
     });
+    const changeSteps = pathSteps(need.path);
+    const item = need.addAt === undefined ? undefined : grantPattern(need.addAt);
+    const adding = item !== undefined && item.steps.length >= changeSteps.length && (access?.grants ?? []).some((token) => {
+        const claims = readGrant(token);
+        return claims !== undefined && claims.subject === access?.subject && claims.owner === at.owner && claims.rights.includes("add");
+    });
     const asks = checkAccess(access, { ...whole, right: "request" }, context);
-    if (below.length === 0) {
+    if (below.length === 0 && !adding) {
         return asks.ok ? { ok: true, right: "request", allowed: asks } : writes;
     }
-    const depth = Math.max(...below.map((pattern) => pattern.steps.length)) - pathSteps(at.path).length;
+    const depth = Math.max(0, ...below.map((pattern) => pattern.steps.length - pathSteps(at.path).length), adding && item !== undefined ? item.steps.length - changeSteps.length : 0);
     let wrote: AccessAllowed | undefined;
     let asked: AccessAllowed | undefined;
     const { before, after } = need.values();
+    /** The add right a path rests on: it is in an item at or below the change's path that held nothing before */
+    const added = (path: string): AccessAllowed | undefined => {
+        if (!adding || item === undefined) {
+            return undefined;
+        }
+        const steps = pathSteps(path).slice(0, item.steps.length);
+        if (steps.length < item.steps.length || !steps.every((step, index) => stepAdmits(item.steps[index] as PathPattern["steps"][number], step))) {
+            return undefined;
+        }
+        let held: unknown = before;
+        for (const step of steps.slice(changeSteps.length)) {
+            held = isPlainObject(held) ? held[step] : undefined;
+        }
+        if (held !== undefined) {
+            return undefined;
+        }
+        const allowed = checkAccess(access, { address: need.address, path: steps.length === 0 ? "$" : `$.${steps.join(".")}`, right: "add" }, context);
+        return allowed.ok ? allowed : undefined;
+    };
     for (const path of touchedPaths(need.path, before, after, depth)) {
         const write = checkAccess(access, { address: need.address, path, right: "write" }, context);
         if (write.ok) {
             wrote ??= write;
+            continue;
+        }
+        const add = added(path);
+        if (add !== undefined) {
+            wrote ??= add;
             continue;
         }
         const ask = asks.ok ? asks : checkAccess(access, { address: need.address, path, right: "request" }, context);

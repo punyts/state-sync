@@ -95,7 +95,12 @@ export interface AuthorityOptions {
      * writes freely, anyone else needs a write grant that covers the path, checked at each change, so a revoked grant
      * stops working at once. Without it the caller decides who connects
      */
-    access?: { address: string; context: () => GrantContext };
+    access?: {
+        address: string;
+        context: () => GrantContext;
+        /** What an item of the namespace is, which an `add` grant makes where none was (`checkChange`): `$.data.records.*` for a dataset */
+        addAt?: string;
+    };
     /**
      * Requests (docs/design/statenet-requests.md), with `access`: a change from a session that may request
      * and not write its path waits as a request until the owner, or someone who may read and write the path, decides it
@@ -152,6 +157,11 @@ export interface ChangeContext {
     since: RevisedChange[];
     /** An approved request: who asked and when, and who approved it */
     request?: { by: string; at: number; approvedBy: string };
+    /**
+     * Who the change is by: the subject of the session's access (the person, for an agent acting for them) and its
+     * actor (the agent when one acts, else the subject); for an approved request, who asked. Absent without access
+     */
+    by?: { subject?: string; actor?: string };
 }
 
 /** A handler's answer; undefined applies the change */
@@ -793,7 +803,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         if (!isEphemeral(request.change.path) && holdsTooMany()) {
             return { ok: false, code: "unsaved", reason: `${namespace} holds ${unsaved} changes that are not saved yet` };
         }
-        const outcome = runHandlers(request.clientId, request.change, { by: request.by, at: request.at, approvedBy: access.subject });
+        const outcome = runHandlers(request.clientId, request.change, { by: request.by, at: request.at, approvedBy: access.subject }, store, { subject: request.by, ...(request.actor === undefined ? {} : { actor: request.actor }) });
         if ("reason" in outcome) {
             return endRequest(request, "rejected", { decidedBy: access.subject, code: "logic" });
         }
@@ -927,7 +937,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
     };
 
     /** Runs the handlers that touch the change in registration order: the change as adjusted, or the first rejection */
-    const runHandlers = (clientId: string, received: Change, request?: ChangeContext["request"], read: Store<any> = store): { change: Change; adjusted: boolean } | { reason: string } => {
+    const runHandlers = (clientId: string, received: Change, request?: ChangeContext["request"], read: Store<any> = store, by?: ChangeContext["by"]): { change: Change; adjusted: boolean } | { reason: string } => {
         let change = received;
         let adjusted = false;
         const since = log.filter((logged) => logged.revision > received.base);
@@ -945,7 +955,8 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                     get: (path) => copyJson(read.get(path)),
                     stale,
                     since: copyJson<RevisedChange[]>(since),
-                    ...(request === undefined ? {} : { request: { ...request } })
+                    ...(request === undefined ? {} : { request: { ...request } }),
+                    ...(by === undefined ? {} : { by: { ...by } })
                 });
             }
             catch (error) {
@@ -1235,6 +1246,9 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
     };
 
+    /** Who a session's changes are by, as change handlers are told */
+    const byOf = (access: Access | undefined): ChangeContext["by"] => (access === undefined ? undefined : { subject: access.subject, ...(actorOf(access) === undefined ? {} : { actor: actorOf(access) }) });
+
     /** The value at a change's path now and once the change is applied, for `checkChange` */
     const valuesOf = (change: Pick<Change, "path" | "op" | "value">): { before: unknown; after: unknown } => {
         const before = store.get(change.path) as unknown;
@@ -1255,7 +1269,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
         if (session.asRequest === true) {
             //a change a device applied after its token was fenced: a request, never a write
-            const checked = options.access === undefined ? undefined : checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received) }, options.access.context());
+            const checked = options.access === undefined ? undefined : checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received), ...(options.access.addAt === undefined ? {} : { addAt: options.access.addAt }) }, options.access.context());
             if (checked !== undefined && !checked.ok) {
                 rejected(session, received, "no write or request access");
                 ack(session, { id: received.id, result: "rejected", reason: checked.reason, code: "access" });
@@ -1272,7 +1286,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
         }
         if (options.access !== undefined) {
             //written where a write covers what the change alters; without write, a session that may request it asks
-            const allowed = checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received) }, options.access.context());
+            const allowed = checkChange(session.access, { address: options.access.address, path: received.path, values: () => valuesOf(received), ...(options.access.addAt === undefined ? {} : { addAt: options.access.addAt }) }, options.access.context());
             if (allowed.ok && allowed.right === "request" && !isSecret(received.path)) {
                 makeRequest(session, received, allowed.allowed);
                 return;
@@ -1292,7 +1306,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
                 return;
             }
             //the server logic's gates run here, on the node, before the device orders the change
-            const gated = runHandlers(session.clientId, received);
+            const gated = runHandlers(session.clientId, received, undefined, store, byOf(session.access));
             if ("reason" in gated) {
                 rejected(session, received, "server logic");
                 ack(session, { id: received.id, result: "rejected", reason: gated.reason, code: "logic" });
@@ -1315,7 +1329,7 @@ export const createAuthority = async (options: AuthorityOptions): Promise<Author
             );
             return;
         }
-        const outcome = runHandlers(session.clientId, received);
+        const outcome = runHandlers(session.clientId, received, undefined, store, byOf(session.access));
         if ("reason" in outcome) {
             rejected(session, received, "server logic");
             ack(session, { id: received.id, result: "rejected", reason: outcome.reason, code: "logic" });

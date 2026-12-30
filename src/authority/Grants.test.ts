@@ -302,4 +302,31 @@ describe("record and field rights at the owner node", () => {
         // Assert
         expect(acks()).toEqual([["c1", "applied"], ["c2", "requested"]]);
     });
+
+    it("should let an add right make new records and change none that are there", async () => {
+        // Arrange
+        const { keyOf, alice } = keys();
+        const authority = await createAuthority({
+            namespace: "alice.notes",
+            storage: createMemoryNamespaceStorage(),
+            initial: { data: { notes: { n1: { title: "One" } } } },
+            access: { address: ADDRESS, context: () => ({ keyOf, now: NOW }), addAt: "$.data.notes.*" }
+        });
+        const received: SyncMessage[] = [];
+        const bob = connectJson(authority, (message) => received.push(message), () => undefined, { subject: "bob", grants: [root(alice.privateKey, { pattern: "$.apps.notes.data", rights: ["read", "add"] })] });
+        bob.receive(JSON.stringify({ type: "hello", namespace: "alice.notes", revision: 0, clientId: "b", protocol: 4 }));
+        const send = (id: string, path: string, op: string, value?: unknown) => bob.receive(JSON.stringify({ type: "change", change: { id, path, op, ...(value === undefined ? {} : { value }), base: 0 } }));
+
+        // Act
+        send("c1", "$.data.notes.n2", "set", { title: "New" });
+        send("c2", "$.data.notes.n1", "set", { title: "Changed" });
+        send("c3", "$.data.notes.n1.body", "set", "Added to another's");
+        send("c4", "$.data.notes.n2", "set", { title: "Again" });
+        send("c5", "$.data.notes.n1", "delete");
+        send("c6", "$.data.notes", "set", { n1: { title: "One" }, n2: { title: "New" }, n3: { title: "Third" } });
+
+        // Assert
+        const acks = received.filter((message) => message.type === "ack").map((message) => [(message as { id: string }).id, (message as { result: string }).result]);
+        expect(acks).toEqual([["c1", "applied"], ["c2", "rejected"], ["c3", "rejected"], ["c4", "rejected"], ["c5", "rejected"], ["c6", "applied"]]);
+    });
 });
